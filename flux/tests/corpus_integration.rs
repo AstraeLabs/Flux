@@ -327,17 +327,10 @@ fn the_corpus_covers_a_64_bit_tfdt() {
 /// slices without a message, so there the check is only probabilistic.
 #[test]
 fn a_wrong_key_is_refused_for_the_codecs_that_can_prove_it() {
-    // Only (E-)AC-3 is judged without ffmpeg (sync word); AAC and H.264 are test-decoded by it.
-    let ffmpeg = ffmpeg_available();
-    if !ffmpeg {
-        eprintln!("ffmpeg not found on PATH -- only the (E-)AC-3 files can be checked");
-    }
+    // Every codec in the corpus has an in-process check, so this does not need ffmpeg.
     let work = unique_temp_dir("wrongkey");
     let mut checked = 0;
-    for entry in manifest()
-        .into_iter()
-        .filter(|e| e.wrong_key_refused && (ffmpeg || e.file.contains("ac3")))
-    {
+    for entry in manifest().into_iter().filter(|e| e.wrong_key_refused) {
         let kid = entry.keys[0].split(':').next().unwrap();
         let data = std::fs::read(corpus().join(&entry.file)).unwrap();
         for seed in 1u8..=6 {
@@ -369,7 +362,7 @@ fn a_wrong_key_is_refused_for_the_codecs_that_can_prove_it() {
         }
     }
     assert!(
-        checked >= if ffmpeg { 60 } else { 12 },
+        checked >= 100,
         "expected to check many files, checked {checked}"
     );
     let _ = std::fs::remove_dir_all(&work);

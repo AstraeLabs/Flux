@@ -526,3 +526,92 @@ fn stdout_mode_prints_nothing_but_media_on_stdout_when_it_fails() {
     assert!(!piped.stderr.is_empty(), "the reason must be on stderr");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stdout_mode_also_takes_a_single_fragmented_file() {
+    let dir = unique_temp_dir("stdout-file");
+    let input = fixture("cenc_audio.mp4");
+    let original = std::fs::read(&input).unwrap();
+    let chunks = dir.join("chunks");
+    std::fs::create_dir_all(&chunks).unwrap();
+    write_chunks(&chunks, &original);
+
+    for extra in [&[][..], &["--tfdt-rebase"][..]] {
+        let via_chunks = flux_bin()
+            .args(["--no-profile", "--chunks"])
+            .arg(&chunks)
+            .args(["-o", "-", "--key", KEY])
+            .args(extra)
+            .output()
+            .unwrap();
+        let via_file = flux_bin()
+            .arg("--no-profile")
+            .arg(&input)
+            .args(["-o", "-", "--key", KEY])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            via_file.status.success(),
+            "single file -o - failed ({extra:?}): {}",
+            String::from_utf8_lossy(&via_file.stderr)
+        );
+        assert!(via_chunks.status.success());
+        assert_eq!(
+            via_file.stdout, via_chunks.stdout,
+            "a single file and the same bytes as --chunks must stream the same ({extra:?})"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&input).unwrap(),
+        original,
+        "-o - must not touch the input"
+    );
+
+    // What cannot be streamed is refused with a reason and nothing on stdout.
+    let progressive =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rotation/prog_cenc_avc.mp4");
+    let progressive_key = "11223344556677889900aabbccddeeff:00112233445566778899aabbccddeeff";
+    let cases: [(Vec<&std::ffi::OsStr>, &str, &str); 4] = [
+        (
+            vec![progressive.as_os_str()],
+            progressive_key,
+            "need a fragmented MP4",
+        ),
+        (
+            vec![input.as_os_str(), "-f".as_ref(), "progressive".as_ref()],
+            KEY,
+            "-f/--format does not apply",
+        ),
+        (
+            vec![
+                input.as_os_str(),
+                "--fragments-info".as_ref(),
+                input.as_os_str(),
+            ],
+            KEY,
+            "--fragments-info",
+        ),
+        (
+            vec![input.as_os_str(), "--tracks".as_ref(), "1".as_ref()],
+            KEY,
+            "--tracks is not supported",
+        ),
+    ];
+    for (args, key, reason) in cases {
+        let out = flux_bin()
+            .arg("--no-profile")
+            .args(&args)
+            .args(["-o", "-", "--key", key])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        assert!(out.stdout.is_empty(), "{args:?}: nothing may reach stdout");
+        assert!(
+            stderr.contains(reason),
+            "{args:?}: unexpected message: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

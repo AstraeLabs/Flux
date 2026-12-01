@@ -14,6 +14,8 @@ cbc        = { version = "0.1", default-features = false, optional = true }
 zeroize    = { version = "1", default-features = false, features = ["alloc"], optional = true }
 clap       = { version = "4.5", features = ["derive"], optional = true }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
+symphonia-core      = { version = "0.6.1", optional = true }
+symphonia-codec-aac = { version = "0.6.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 flux-iocp = { path = "../flux-iocp", version = "0.0.1", optional = true }
@@ -29,7 +31,7 @@ std    = ["bitforge/std", "thiserror/std", "serde?/std"]
 serde  = ["dep:serde", "bitforge/serde"]
 cenc   = ["dep:aes", "dep:ctr", "dep:cbc", "dep:zeroize", "ctr/zeroize", "cbc/zeroize"]
 sample-aes = ["cenc", "cbc/alloc", "cbc/block-padding"]
-cli    = ["dep:clap", "std", "dep:flux-iocp", "dep:serde_json"]
+cli    = ["dep:clap", "std", "dep:flux-iocp", "dep:serde_json", "dep:symphonia-core", "dep:symphonia-codec-aac"]
 
 [dev-dependencies]
 serde_json   = "1.0"

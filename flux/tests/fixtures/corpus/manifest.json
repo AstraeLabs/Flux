@@ -42,7 +42,7 @@
   "key": "00112233445566778899aabbccddeeff",
   "packet_md5": "MD5=5b27add16f5cfb4ab5d95fb84ba9e6c9",
   "first_tfdt": 0,
-  "wrong_key_refused": false
+  "wrong_key_refused": true
  },
  {
   "file": "pkg_cenc_hev1.mp4",
@@ -51,7 +51,7 @@
   "key": "00112233445566778899aabbccddeeff",
   "packet_md5": "MD5=5b27add16f5cfb4ab5d95fb84ba9e6c9",
   "first_tfdt": 0,
-  "wrong_key_refused": false
+  "wrong_key_refused": true
  },
  {
   "file": "b4_cenc_hvc1.mp4",
@@ -60,7 +60,7 @@
   "key": "00112233445566778899aabbccddeeff",
   "packet_md5": "MD5=5b27add16f5cfb4ab5d95fb84ba9e6c9",
   "first_tfdt": 0,
-  "wrong_key_refused": false
+  "wrong_key_refused": true
  },
  {
   "file": "pkg_cbcs_avc.mp4",
@@ -168,7 +168,7 @@
   "key": "00112233445566778899aabbccddeeff",
   "packet_md5": "MD5=5b27add16f5cfb4ab5d95fb84ba9e6c9",
   "first_tfdt": 0,
-  "wrong_key_refused": false
+  "wrong_key_refused": true
  },
  {
   "file": "gpac_keyroll10_avc.mp4",

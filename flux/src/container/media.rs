@@ -446,10 +446,15 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
             })
         }
         SampleEntryVariant::Mha(mha) => {
-            let config = MHADecoderConfigurationRecord::parse(config_box_body(
-                &mha.config_boxes,
-                &MHAC_FOURCC,
-            )?)?;
+            let is_multi_stream = mha.codec_type == crate::mpegh::MHM1_FOURCC
+                || mha.codec_type == crate::mpegh::MHM2_FOURCC;
+            let config = match config_box_body(&mha.config_boxes, &MHAC_FOURCC) {
+                Ok(body) => MHADecoderConfigurationRecord::parse(body)?,
+                Err(_) if is_multi_stream => {
+                    MHADecoderConfigurationRecord::new(0, 0, alloc::vec::Vec::new())
+                }
+                Err(e) => return Err(e),
+            };
             Ok(CodecConfig::MpegH {
                 config,
                 channel_count: mha.channelcount,

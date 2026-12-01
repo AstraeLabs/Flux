@@ -14,6 +14,8 @@ mod extract_text;
 #[cfg(feature = "cenc")]
 mod inplace;
 #[cfg(feature = "cenc")]
+mod key_plan;
+#[cfg(feature = "cenc")]
 mod key_sanity;
 #[cfg(all(feature = "cli", feature = "cenc"))]
 mod scan;
@@ -224,7 +226,8 @@ pub struct Args {
     #[arg(long = "extract-text", help_heading = "Inspect")]
     pub extract_text: bool,
 
-    /// Content key for a protected track (repeatable, one per track)
+    /// Content key for a protected track (repeatable; the same KID may be given multiple
+    /// times to handle same-KID key rotation, selecting the working key per fragment)
     #[cfg(feature = "cenc")]
     #[arg(long = "key", value_name = "KID:KEY", help_heading = "CENC decrypt")]
     pub keys: Vec<String>,
@@ -334,7 +337,15 @@ pub enum CliError {
     NoTracksSelected,
     BadKey(String),
     UnsupportedSampleAes,
-    KeySanityCheckFailed { track_id: u32, detail: String },
+    KeySanityCheckFailed {
+        track_id: u32,
+        detail: String,
+    },
+    /// Several `--key` values for one KID and the checks cannot tell which fragment uses which.
+    KeySelectionFailed {
+        track_id: u32,
+        detail: String,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -369,10 +380,17 @@ impl fmt::Display for CliError {
             ),
             CliError::KeySanityCheckFailed { track_id, detail } => write!(
                 f,
-                "decrypt likely failed: key is wrong for track {track_id}'s KID -- decoding the \
-                 first decrypted frame produced invalid media ({detail}). CENC/AES-CTR has no \
-                 built-in integrity check, so a wrong key still produces a same-length output; \
-                 this is caught by test-decoding the first frame instead"
+                "decrypt likely failed: key is wrong for track {track_id}'s KID -- \
+                 test-decoding the decrypted media found it invalid ({detail}). CENC/AES-CTR has \
+                 no built-in integrity check, so a wrong key still produces a same-length output; \
+                 this is caught by test-decoding decrypted frames instead. Nothing was written. \
+                 If the key is certainly right, the checker may have misread an unusual stream: \
+                 --skip-key-sanity-check skips the check (only with a single key per KID)"
+            ),
+            CliError::KeySelectionFailed { track_id, detail } => write!(
+                f,
+                "cannot tell which of the keys given for track {track_id}'s KID each fragment \
+                 uses: {detail}. Nothing was written"
             ),
         }
     }
@@ -500,20 +518,85 @@ fn profile_enabled() -> bool {
     runtime_config().profile.unwrap_or(true)
 }
 
+/// Decrypt one contiguous sample run of a fragment with `key`, then run the one-time wrong-key
+/// check on it while `check_due` (single-key tracks; several-key tracks were checked per
+/// fragment by the key plan before anything was written).
 #[cfg(feature = "cenc")]
-fn first_encrypted_sync_sample_range(
+#[allow(clippy::too_many_arguments)]
+fn decrypt_fragment_run(
+    track_id: u32,
+    crypto_track: &crate::cenc_decrypt::TrackCrypto,
+    codec: &crate::CodecConfig,
     entries: &[crate::cenc::SampleEncryptionEntry],
     layouts: &[crate::cenc_decrypt::FragmentSampleLayout],
-    sizes: &[usize],
-) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    for ((entry, layout), &size) in entries.iter().zip(layouts).zip(sizes) {
-        if entry.is_encrypted && layout.is_sync {
-            return Some((offset, size));
-        }
-        offset += size;
+    key: &[u8; 16],
+    key_map: &crate::cenc_decrypt::KeyMap,
+    check_due: &mut bool,
+    ffmpeg_path: Option<&Path>,
+    buf: &mut [u8],
+    scratch: &mut crate::cenc_decrypt::DecryptScratch,
+    p2_crypto: &mut std::time::Duration,
+) -> CliResult<()> {
+    let sizes: Vec<usize> = layouts.iter().map(|l| l.size as usize).collect();
+    let mut offsets: Vec<usize> = Vec::with_capacity(sizes.len());
+    let mut pos = 0usize;
+    for &s in &sizes {
+        offsets.push(pos);
+        pos = pos
+            .checked_add(s)
+            .ok_or_else(|| invalid("sample sizes overflow"))?;
     }
-    None
+    if pos > buf.len() {
+        return Err(invalid(
+            "sample layout does not match the data/crypto entries",
+        ));
+    }
+
+    let __s = std::time::Instant::now();
+    decrypt_run_maybe_parallel(crypto_track, entries, key, key_map, buf, &sizes, scratch)?;
+    *p2_crypto += __s.elapsed();
+
+    if *check_due
+        && let Some((probe_idx, last_is_frag_end)) =
+            key_sanity::probe_indices(entries, layouts, key_sanity::wanted_samples(codec))
+    {
+        *check_due = false;
+        let samples: Vec<&[u8]> = probe_idx
+            .iter()
+            .map(|&i| &buf[offsets[i]..offsets[i] + sizes[i]])
+            .collect();
+        let durs: Vec<u32> = probe_idx.iter().map(|&i| layouts[i].duration).collect();
+        if let Err(detail) = key_sanity::check_samples_with_durations(
+            codec,
+            &samples,
+            &durs,
+            last_is_frag_end,
+            ffmpeg_path,
+        ) {
+            return Err(CliError::KeySanityCheckFailed { track_id, detail });
+        }
+    }
+    Ok(())
+}
+
+/// The key for chunk `ci` of `track_idx`: the per-fragment plan's choice when the track's KID
+/// has several keys, else the track's only key. `None` for a clear track.
+#[cfg(feature = "cenc")]
+fn chunk_key<'k>(
+    track_idx: usize,
+    ci: usize,
+    chunk_moof: &[usize],
+    track_keys: &'k [Option<[u8; 16]>],
+    track_plans: &[Option<key_plan::KeyPlan>],
+    key_map: &'k crate::cenc_decrypt::KeyMap,
+) -> CliResult<Option<&'k [u8; 16]>> {
+    match &track_plans[track_idx] {
+        Some(plan) => plan
+            .key(key_map, chunk_moof[ci])
+            .map(Some)
+            .ok_or_else(|| invalid("no planned key for a fragment")),
+        None => Ok(track_keys[track_idx].as_ref()),
+    }
 }
 
 #[cfg(feature = "cenc")]
@@ -968,6 +1051,18 @@ fn run_guarded(args: &Args) -> CliResult<(Container, OutputFormat)> {
             "-o/--output is required",
         )));
     };
+    // `-o -` streams the decrypted fragmented MP4: a progressive file needs a seekable output.
+    if out == Path::new("-") {
+        if args.fragments_info.is_some() {
+            return Err(invalid("-o - cannot be used with --fragments-info"));
+        }
+        if args.format.is_some() {
+            return Err(invalid(
+                "-o - writes the decrypted fragmented MP4 as it is; -f/--format does not apply",
+            ));
+        }
+        return run_fmp4_inplace(args);
+    }
     let in_path = input_path(args);
     let mut inputs: Vec<&Path> = vec![in_path];
     if let Some(init) = args.fragments_info.as_deref() {
@@ -987,13 +1082,13 @@ pub fn ensure_stdout_is_not_a_terminal(is_terminal: bool) -> CliResult<()> {
     Ok(())
 }
 
-/// `--in-place` and/or `--chunks`: size-preserving decrypt of a fragmented MP4.
+/// `--in-place`, `--chunks` and/or `-o -`: size-preserving decrypt of a fragmented MP4.
 #[cfg(feature = "cenc")]
 fn run_fmp4_inplace(args: &Args) -> CliResult<(Container, OutputFormat)> {
     init_runtime_config(args);
     if !args.tracks.is_empty() {
         return Err(invalid(
-            "--tracks is not supported with --in-place/--chunks",
+            "--tracks is not supported with --in-place, --chunks or -o -",
         ));
     }
     let paths: Vec<PathBuf> = match &args.chunks {
@@ -1358,10 +1453,13 @@ fn decrypt_input(input: &[u8], container: Container, keys: &[String]) -> CliResu
             "--decrypt only applies to CENC-protected MP4/CMAF input",
         )));
     }
-    let mut key_map = crate::cenc_decrypt::KeyMap::new();
-    for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.insert(kid, key);
+    let key_map = build_key_map(keys)?;
+    if key_map.any_multiple_keys() {
+        // This whole-file path decrypts each track with one key and cannot check fragments.
+        return Err(invalid(
+            "several --key values for one KID need a moov+moof (fragmented) or moov-only MP4 \
+             input; this input layout is decrypted with a single key per KID",
+        ));
     }
     let decryptor = crate::cenc_decrypt::CencDecryptor::from_fmp4(input)?;
     let mut media = decryptor.demux()?;
@@ -1609,22 +1707,25 @@ fn io_depth() -> usize {
 fn run_pass2(
     in_path: &Path,
     chunk_plan: &[(usize, usize, usize)],
+    chunk_moof: &[usize],
     track_layout: &[Vec<crate::cenc_decrypt::FragmentSampleLayout>],
     track_crypto: &[Vec<crate::cenc::SampleEncryptionEntry>],
     target_track_ids: &[u32],
     track_codecs: &[crate::CodecConfig],
     crypto_tracks: &[crate::cenc_decrypt::TrackCrypto],
     track_keys: &[Option<[u8; 16]>],
+    track_plans: &[Option<key_plan::KeyPlan>],
     key_map: &crate::cenc_decrypt::KeyMap,
     ffmpeg_path: Option<&Path>,
     p2_read: &mut std::time::Duration,
     p2_crypto: &mut std::time::Duration,
     buf_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
 ) -> CliResult<()> {
-    let mut job_plan: Vec<(usize, usize, usize)> = Vec::new();
+    // (chunk index, track index, first sample, sample count) per contiguous read job.
+    let mut job_plan: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut jobs: Vec<(u64, usize)> = Vec::new();
     let in_len = fs::metadata(in_path)?.len();
-    for &(track_idx, start, count) in chunk_plan {
+    for (ci, &(track_idx, start, count)) in chunk_plan.iter().enumerate() {
         let layouts = &track_layout[track_idx][start..start + count];
         for (local_start, local_count) in split_into_contiguous_runs(layouts) {
             let abs_start = start + local_start;
@@ -1634,7 +1735,7 @@ fn run_pass2(
                 .map(|l| l.size as usize)
                 .sum();
             checked_box_end(file_offset, byte_len as u64, in_len)?;
-            job_plan.push((track_idx, abs_start, local_count));
+            job_plan.push((ci, track_idx, abs_start, local_count));
             jobs.push((file_offset, byte_len));
         }
     }
@@ -1649,7 +1750,10 @@ fn run_pass2(
     let mut result: CliResult<()> = Ok(());
     let mut scratch = crate::cenc_decrypt::DecryptScratch::default();
     let key_sanity_on = key_sanity_check_enabled();
-    let mut key_sanity_checked = vec![false; target_track_ids.len()];
+    let mut check_due: Vec<bool> = track_plans
+        .iter()
+        .map(|p| key_sanity_on && p.is_none())
+        .collect();
 
     reader.read_all(&jobs, queue_depth, |job_id, r| {
         let __s = std::time::Instant::now();
@@ -1664,53 +1768,39 @@ fn run_pass2(
             };
             *p2_read += __s.elapsed();
 
-            let (track_idx, start, count) = job_plan[next_expected];
+            let (ci, track_idx, start, count) = job_plan[next_expected];
             let track_id = target_track_ids[track_idx];
             let Some(crypto_track) = crypto_tracks.iter().find(|t| t.track_id == track_id) else {
                 result = Err(invalid("no crypto metadata for a selected track"));
                 return false;
             };
-            let key = track_keys[track_idx];
-            // Clear tracks carry no per-sample crypto entries; only slice them when a key
-            // is in play (the sample-count match was verified for those in the caller).
-            let entries: &[crate::cenc::SampleEncryptionEntry] = if key.is_some() {
-                &track_crypto[track_idx][start..start + count]
-            } else {
-                &[]
-            };
-            let layouts = &track_layout[track_idx][start..start + count];
-
-            if let Some(key) = &key {
-                let sizes: Vec<usize> = layouts.iter().map(|l| l.size as usize).collect();
-                let __s = std::time::Instant::now();
-                if let Err(e) = decrypt_run_maybe_parallel(
-                    crypto_track,
-                    entries,
-                    key,
-                    key_map,
-                    &mut buf,
-                    &sizes,
-                    &mut scratch,
-                ) {
+            let key = match chunk_key(track_idx, ci, chunk_moof, track_keys, track_plans, key_map) {
+                Ok(k) => k,
+                Err(e) => {
                     result = Err(e);
                     return false;
                 }
-                *p2_crypto += __s.elapsed();
-                if key_sanity_on && !key_sanity_checked[track_idx] {
-                    if let Some((off, len)) =
-                        first_encrypted_sync_sample_range(entries, layouts, &sizes)
-                    {
-                        key_sanity_checked[track_idx] = true;
-                        if let Err(detail) = key_sanity::check_first_sample(
-                            &track_codecs[track_idx],
-                            &buf[off..off + len],
-                            ffmpeg_path,
-                        ) {
-                            result = Err(CliError::KeySanityCheckFailed { track_id, detail });
-                            return false;
-                        }
-                    }
-                }
+            };
+            // Clear tracks carry no per-sample crypto entries; only slice them when a key
+            // is in play (the sample-count match was verified for those in the caller).
+            if let Some(key) = key
+                && let Err(e) = decrypt_fragment_run(
+                    track_id,
+                    crypto_track,
+                    &track_codecs[track_idx],
+                    &track_crypto[track_idx][start..start + count],
+                    &track_layout[track_idx][start..start + count],
+                    key,
+                    key_map,
+                    &mut check_due[track_idx],
+                    ffmpeg_path,
+                    &mut buf,
+                    &mut scratch,
+                    p2_crypto,
+                )
+            {
+                result = Err(e);
+                return false;
             }
             if buf_tx.send(buf).is_err() {
                 result = Err(CliError::Flux(crate::Error::InvalidInput(
@@ -1730,12 +1820,14 @@ fn run_pass2(
 fn run_pass2(
     file: &mut fs::File,
     chunk_plan: &[(usize, usize, usize)],
+    chunk_moof: &[usize],
     track_layout: &[Vec<crate::cenc_decrypt::FragmentSampleLayout>],
     track_crypto: &[Vec<crate::cenc::SampleEncryptionEntry>],
     target_track_ids: &[u32],
     track_codecs: &[crate::CodecConfig],
     crypto_tracks: &[crate::cenc_decrypt::TrackCrypto],
     track_keys: &[Option<[u8; 16]>],
+    track_plans: &[Option<key_plan::KeyPlan>],
     key_map: &crate::cenc_decrypt::KeyMap,
     ffmpeg_path: Option<&Path>,
     p2_read: &mut std::time::Duration,
@@ -1745,20 +1837,18 @@ fn run_pass2(
     let mut scratch: Vec<u8> = Vec::with_capacity(4 << 20);
     let mut cbc_scratch = crate::cenc_decrypt::DecryptScratch::default();
     let key_sanity_on = key_sanity_check_enabled();
-    let mut key_sanity_checked = vec![false; target_track_ids.len()];
-    for &(track_idx, start, count) in chunk_plan {
+    let mut check_due: Vec<bool> = track_plans
+        .iter()
+        .map(|p| key_sanity_on && p.is_none())
+        .collect();
+    for (ci, &(track_idx, start, count)) in chunk_plan.iter().enumerate() {
         let track_id = target_track_ids[track_idx];
         let crypto_track = crypto_tracks
             .iter()
             .find(|t| t.track_id == track_id)
             .ok_or_else(|| invalid("no crypto metadata for a selected track"))?;
-        let key = track_keys[track_idx];
         let layouts = &track_layout[track_idx][start..start + count];
-        let entries: &[crate::cenc::SampleEncryptionEntry] = if key.is_some() {
-            &track_crypto[track_idx][start..start + count]
-        } else {
-            &[]
-        };
+        let key = chunk_key(track_idx, ci, chunk_moof, track_keys, track_plans, key_map)?;
 
         let mut idx = 0;
         while idx < layouts.len() {
@@ -1766,38 +1856,22 @@ fn run_pass2(
             let (run_len, run_bytes) = read_contiguous_run(file, &layouts[idx..], &mut scratch)?;
             *p2_read += __s.elapsed();
             let mut buf = scratch[..run_bytes].to_vec();
-            if let Some(key) = &key {
-                let sizes: Vec<usize> = layouts[idx..idx + run_len]
-                    .iter()
-                    .map(|l| l.size as usize)
-                    .collect();
-                let run_entries = &entries[idx..idx + run_len];
-                let run_layouts = &layouts[idx..idx + run_len];
-                let __s = std::time::Instant::now();
-                decrypt_run_maybe_parallel(
+            if let Some(key) = key {
+                let entries = &track_crypto[track_idx][start..start + count];
+                decrypt_fragment_run(
+                    track_id,
                     crypto_track,
-                    run_entries,
+                    &track_codecs[track_idx],
+                    &entries[idx..idx + run_len],
+                    &layouts[idx..idx + run_len],
                     key,
                     key_map,
+                    &mut check_due[track_idx],
+                    ffmpeg_path,
                     &mut buf,
-                    &sizes,
                     &mut cbc_scratch,
+                    p2_crypto,
                 )?;
-                *p2_crypto += __s.elapsed();
-                if key_sanity_on && !key_sanity_checked[track_idx] {
-                    if let Some((off, len)) =
-                        first_encrypted_sync_sample_range(run_entries, run_layouts, &sizes)
-                    {
-                        key_sanity_checked[track_idx] = true;
-                        if let Err(detail) = key_sanity::check_first_sample(
-                            &track_codecs[track_idx],
-                            &buf[off..off + len],
-                            ffmpeg_path,
-                        ) {
-                            return Err(CliError::KeySanityCheckFailed { track_id, detail });
-                        }
-                    }
-                }
             }
             if buf_tx.send(buf).is_err() {
                 return Err(CliError::Flux(crate::Error::InvalidInput(
@@ -1818,7 +1892,7 @@ fn stream_decrypt_to_progressive_mp4(
     tracks_filter: &[u32],
     ffmpeg_path: Option<&Path>,
 ) -> CliResult<bool> {
-    use crate::cenc_decrypt::{self, KeyMap};
+    use crate::cenc_decrypt;
     use crate::media::Track;
     use crate::pipeline::TrackSpec;
     use crate::progressive::{ProgressiveMux, SampleMeta};
@@ -1870,11 +1944,7 @@ fn stream_decrypt_to_progressive_mp4(
         }));
     }
 
-    let mut key_map = KeyMap::new();
-    for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.insert(kid, key);
-    }
+    let key_map = build_key_map(keys)?;
 
     let track_specs: Vec<_> = specs
         .into_iter()
@@ -1968,6 +2038,8 @@ fn stream_decrypt_to_progressive_mp4(
     let mut track_crypto: Vec<Vec<crate::cenc::SampleEncryptionEntry>> =
         alloc_vec_of_empty(target_track_ids.len());
     let mut chunk_plan: Vec<(usize, usize, usize)> = Vec::new();
+    // The moof each chunk_plan entry comes from (labels the per-fragment key plans).
+    let mut chunk_moof: Vec<usize> = Vec::new();
     let mut next_dts: std::collections::BTreeMap<u32, i64> = std::collections::BTreeMap::new();
     let mut __pass1_io = std::time::Duration::ZERO;
     let mut __pass1_parse = std::time::Duration::ZERO;
@@ -1981,7 +2053,7 @@ fn stream_decrypt_to_progressive_mp4(
     } else {
         None
     };
-    for moof_box in &moof_boxes {
+    for (moof_idx, moof_box) in moof_boxes.iter().enumerate() {
         let __s = std::time::Instant::now();
         let moof_bytes = read_region(&mut file, moof_box.offset, moof_box.size)?;
         __pass1_io += __s.elapsed();
@@ -2005,6 +2077,7 @@ fn stream_decrypt_to_progressive_mp4(
             let count = ft.layout.len();
             if count > 0 {
                 chunk_plan.push((track_idx, start, count));
+                chunk_moof.push(moof_idx);
             }
             track_layout[track_idx].extend(ft.layout);
             track_crypto[track_idx].extend(ft.crypto);
@@ -2082,8 +2155,66 @@ fn stream_decrypt_to_progressive_mp4(
         );
     }
 
+    // Every key is settled before the output exists: a missing or wrong key never leaves a
+    // half-written file behind.
+    let mut track_keys: Vec<Option<[u8; 16]>> = Vec::with_capacity(target_track_ids.len());
+    let mut track_plans: Vec<Option<key_plan::KeyPlan>> =
+        Vec::with_capacity(target_track_ids.len());
+    let __t_plan = std::time::Instant::now();
+    for (track_idx, &track_id) in target_track_ids.iter().enumerate() {
+        let crypto_track = crypto_tracks
+            .iter()
+            .find(|t| t.track_id == track_id)
+            .ok_or_else(|| invalid("no crypto metadata for a selected track"))?;
+        let key = if crypto_track.tenc.default_is_protected != 0 {
+            Some(
+                *key_map
+                    .get(&crypto_track.tenc.default_kid)
+                    .ok_or(invalid("no content key for the track's default_KID"))?,
+            )
+        } else {
+            None
+        };
+        if key.is_some() && track_layout[track_idx].len() != track_crypto[track_idx].len() {
+            return Err(invalid("sample count mismatch between trun and senc"));
+        }
+        track_keys.push(key);
+        let codec = &track_codecs[track_idx];
+        let plan = match key_plan::KeyPlanner::for_track(&key_map, crypto_track, codec, ffmpeg_path)
+        {
+            Some(mut planner) => {
+                let mut last_moof = None;
+                for (ci, &(t, start, count)) in chunk_plan.iter().enumerate() {
+                    // A moof with two trafs for one track: its first traf decides.
+                    if t != track_idx || last_moof == Some(chunk_moof[ci]) {
+                        continue;
+                    }
+                    last_moof = Some(chunk_moof[ci]);
+                    let layouts = &track_layout[track_idx][start..start + count];
+                    let probe = key_plan::Probe::build(
+                        codec,
+                        &track_crypto[track_idx][start..start + count],
+                        |i| layouts[i].is_sync,
+                        |i| layouts[i].duration,
+                        |i| read_region(&mut file, layouts[i].file_offset, layouts[i].size as u64),
+                    )?;
+                    planner.push(chunk_moof[ci], probe)?;
+                }
+                Some(planner.finish()?)
+            }
+            None => None,
+        };
+        track_plans.push(plan);
+    }
+    if __profile && track_plans.iter().any(Option::is_some) {
+        eprintln!(
+            "[profile] per-fragment key plan (several keys for one KID): {:?}",
+            __t_plan.elapsed()
+        );
+    }
+
     let mut out_file = fs::File::create(out_path)?;
-    out_file.write_all(&header)?;
+    let mut result: CliResult<()> = out_file.write_all(&header).map_err(CliError::Io);
     drop(header);
     let mut __p2_read = std::time::Duration::ZERO;
     let mut __p2_crypto = std::time::Duration::ZERO;
@@ -2102,36 +2233,6 @@ fn stream_decrypt_to_progressive_mp4(
         Ok(written)
     });
 
-    let mut result: CliResult<()> = Ok(());
-
-    let mut track_keys: Vec<Option<[u8; 16]>> = Vec::with_capacity(target_track_ids.len());
-    'setup: for (track_idx, &track_id) in target_track_ids.iter().enumerate() {
-        let Some(crypto_track) = crypto_tracks.iter().find(|t| t.track_id == track_id) else {
-            result = Err(invalid("no crypto metadata for a selected track"));
-            break 'setup;
-        };
-        let key = if crypto_track.tenc.default_is_protected != 0 {
-            match key_map.get(&crypto_track.tenc.default_kid) {
-                Some(k) => Some(*k),
-                None => {
-                    result = Err(CliError::Flux(crate::Error::InvalidInput(
-                        "no content key for the track's default_KID",
-                    )));
-                    break 'setup;
-                }
-            }
-        } else {
-            None
-        };
-        if key.is_some() && track_layout[track_idx].len() != track_crypto[track_idx].len() {
-            result = Err(CliError::Flux(crate::Error::InvalidInput(
-                "sample count mismatch between trun and senc",
-            )));
-            break 'setup;
-        }
-        track_keys.push(key);
-    }
-
     if result.is_ok() {
         result = run_pass2(
             #[cfg(windows)]
@@ -2139,12 +2240,14 @@ fn stream_decrypt_to_progressive_mp4(
             #[cfg(not(windows))]
             &mut file,
             &chunk_plan,
+            &chunk_moof,
             &track_layout,
             &track_crypto,
             &target_track_ids,
             &track_codecs,
             &crypto_tracks,
             &track_keys,
+            &track_plans,
             &key_map,
             ffmpeg_path,
             &mut __p2_read,
@@ -2170,6 +2273,9 @@ fn stream_decrypt_to_progressive_mp4(
             std::time::Duration::ZERO
         }
     };
+    if result.is_err() {
+        let _ = fs::remove_file(out_path);
+    }
     result?;
     if __profile {
         eprintln!(
@@ -2348,7 +2454,7 @@ fn stream_decrypt_progressive_to_progressive_mp4(
     tracks_filter: &[u32],
     ffmpeg_path: Option<&Path>,
 ) -> CliResult<bool> {
-    use crate::cenc_decrypt::{self, KeyMap};
+    use crate::cenc_decrypt;
     use crate::container::progressive_demux::stbl_sample_layout;
     use crate::init_segment::MovieBox;
     use crate::media::Track;
@@ -2418,11 +2524,7 @@ fn stream_decrypt_progressive_to_progressive_mp4(
         }));
     }
 
-    let mut key_map = KeyMap::new();
-    for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.insert(kid, key);
-    }
+    let key_map = build_key_map(keys)?;
 
     let track_specs: Vec<_> = specs
         .into_iter()
@@ -2564,6 +2666,45 @@ fn stream_decrypt_progressive_to_progressive_mp4(
         );
         track.spec.timescale = new_timescale;
     }
+    // Keys are settled before the output exists. Several keys for one KID: the whole track is
+    // one "fragment" here, decided on its first encrypted sync sample.
+    let mut track_keys: Vec<Option<[u8; 16]>> = Vec::with_capacity(target_track_ids.len());
+    let mut key_planned = vec![false; target_track_ids.len()];
+    for (track_idx, &track_id) in target_track_ids.iter().enumerate() {
+        let crypto_track = crypto_tracks
+            .iter()
+            .find(|t| t.track_id == track_id)
+            .ok_or_else(|| invalid("no crypto metadata for a selected track"))?;
+        if crypto_track.tenc.default_is_protected == 0 {
+            track_keys.push(None);
+            continue;
+        }
+        let layouts = &track_layout[track_idx];
+        if layouts.len() != crypto_track.samples.len() {
+            return Err(invalid("sample count mismatch between stbl and senc"));
+        }
+        let codec = &track_codecs[track_idx];
+        let key = match key_plan::KeyPlanner::for_track(&key_map, crypto_track, codec, ffmpeg_path)
+        {
+            Some(mut planner) => {
+                let probe = key_plan::Probe::build(
+                    codec,
+                    &crypto_track.samples,
+                    |i| layouts[i].is_sync,
+                    |i| layouts[i].duration,
+                    |i| read_region(&mut file, layouts[i].file_offset, layouts[i].size as u64),
+                )?;
+                planner.push(0, probe)?;
+                key_planned[track_idx] = true;
+                planner.finish()?.key(&key_map, 0).copied()
+            }
+            None => key_map.get(&crypto_track.tenc.default_kid).copied(),
+        };
+        track_keys.push(Some(
+            key.ok_or(invalid("no content key for the track's default_KID"))?,
+        ));
+    }
+
     let header =
         ProgressiveMux::new(true).open_streaming(&tracks, movie_timescale, &track_samples_meta)?;
     if __profile {
@@ -2601,33 +2742,16 @@ fn stream_decrypt_progressive_to_progressive_mp4(
     let mut result: CliResult<()> = Ok(());
     let mut cbc_scratch = crate::cenc_decrypt::DecryptScratch::default();
     let key_sanity_on = key_sanity_check_enabled();
-    let mut key_sanity_checked = vec![false; target_track_ids.len()];
+    // Planned tracks were already checked; the others get the one-time check below.
+    let mut key_sanity_checked = key_planned;
     'outer: for (track_idx, &track_id) in target_track_ids.iter().enumerate() {
         let Some(crypto_track) = crypto_tracks.iter().find(|t| t.track_id == track_id) else {
             result = Err(invalid("no crypto metadata for a selected track"));
             break 'outer;
         };
-        let key = if crypto_track.tenc.default_is_protected != 0 {
-            match key_map.get(&crypto_track.tenc.default_kid) {
-                Some(k) => Some(*k),
-                None => {
-                    result = Err(CliError::Flux(crate::Error::InvalidInput(
-                        "no content key for the track's default_KID",
-                    )));
-                    break 'outer;
-                }
-            }
-        } else {
-            None
-        };
+        let key = track_keys[track_idx];
         let layouts = &track_layout[track_idx];
         let entries = &crypto_track.samples;
-        if key.is_some() && layouts.len() != entries.len() {
-            result = Err(CliError::Flux(crate::Error::InvalidInput(
-                "sample count mismatch between stbl and senc",
-            )));
-            break 'outer;
-        }
 
         let mut idx = 0;
         while idx < layouts.len() {
@@ -2706,6 +2830,9 @@ fn stream_decrypt_progressive_to_progressive_mp4(
             std::time::Duration::ZERO
         }
     };
+    if result.is_err() {
+        let _ = fs::remove_file(out_path);
+    }
     result?;
     if __profile {
         eprintln!(
@@ -2765,7 +2892,7 @@ fn decrypt_fragment(
     key_sanity_check: bool,
     tfdt_base: Option<u64>,
 ) -> CliResult<()> {
-    use crate::cenc_decrypt::{self, KeyMap};
+    use crate::cenc_decrypt;
 
     let init_bytes = fs::read(init_path)?;
     let moov_bytes = crate::media::find_top_box(&init_bytes, b"moov").ok_or(CliError::Flux(
@@ -2781,21 +2908,18 @@ fn decrypt_fragment(
                        --fragments-info's init segment",
         }));
     }
-    let track_codecs: std::collections::BTreeMap<u32, crate::CodecConfig> = if key_sanity_check {
-        cenc_decrypt::harvest_moov_track_specs(moov_bytes)?
-            .1
-            .into_iter()
-            .map(|s| (s.track_id, s.codec_config))
-            .collect()
-    } else {
-        std::collections::BTreeMap::new()
-    };
+    let key_map = build_key_map(keys)?;
 
-    let mut key_map = KeyMap::new();
-    for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.insert(kid, key);
-    }
+    let track_codecs: std::collections::BTreeMap<u32, crate::CodecConfig> =
+        if key_sanity_check || key_map.any_multiple_keys() {
+            cenc_decrypt::harvest_moov_track_specs(moov_bytes)?
+                .1
+                .into_iter()
+                .map(|s| (s.track_id, s.codec_config))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
 
     let target_track_ids: Vec<u32> = crypto_tracks
         .iter()
@@ -2805,7 +2929,6 @@ fn decrypt_fragment(
     if target_track_ids.is_empty() {
         return Err(CliError::NoTracksSelected);
     }
-    let mut key_sanity_checked: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
 
     let mut data = fs::read(in_path)?;
     let moof_boxes: Vec<(u64, u64)> = scan_top_level_boxes_in_memory(&data)?
@@ -2824,23 +2947,68 @@ fn decrypt_fragment(
     }
 
     let mut next_dts: std::collections::BTreeMap<u32, i64> = std::collections::BTreeMap::new();
-    let mut cbc_scratch = crate::cenc_decrypt::DecryptScratch::default();
+    let mut harvested: Vec<Vec<cenc_decrypt::FragmentTrackSamples>> =
+        Vec::with_capacity(moof_boxes.len());
     for &(moof_off, moof_size) in &moof_boxes {
         let moof_bytes = data
             .get(moof_off as usize..(moof_off + moof_size) as usize)
-            .ok_or_else(|| invalid("moof extends past the end of the data"))?
-            .to_vec();
-        let fragment_tracks = cenc_decrypt::harvest_fragment(
+            .ok_or_else(|| invalid("moof extends past the end of the data"))?;
+        harvested.push(cenc_decrypt::harvest_fragment(
             moof_off,
-            &moof_bytes,
+            moof_bytes,
             &crypto_tracks,
             &target_track_ids,
             &mut next_dts,
             &trex_defaults,
             Some(&data),
-        )?;
-        drop(moof_bytes);
+        )?);
+    }
+    let sample_bytes = |l: &cenc_decrypt::FragmentSampleLayout| -> CliResult<&[u8]> {
+        let start = usize::try_from(l.file_offset).unwrap_or(usize::MAX);
+        data.get(start..start.saturating_add(l.size as usize))
+            .ok_or_else(|| invalid("sample extends past the end of the data"))
+    };
 
+    // Several keys for one KID: settle every fragment's key before decrypting anything.
+    let mut plans: std::collections::BTreeMap<u32, key_plan::KeyPlan> =
+        std::collections::BTreeMap::new();
+    for crypto_track in crypto_tracks
+        .iter()
+        .filter(|t| target_track_ids.contains(&t.track_id))
+    {
+        let Some(cfg) = track_codecs.get(&crypto_track.track_id) else {
+            continue;
+        };
+        let Some(mut planner) =
+            key_plan::KeyPlanner::for_track(&key_map, crypto_track, cfg, ffmpeg_path)
+        else {
+            continue;
+        };
+        for (mi, fragment_tracks) in harvested.iter().enumerate() {
+            let Some(ft) = fragment_tracks
+                .iter()
+                .find(|ft| ft.track_id == crypto_track.track_id)
+            else {
+                continue;
+            };
+            if ft.layout.len() != ft.crypto.len() {
+                return Err(invalid("sample count mismatch between trun and senc"));
+            }
+            let probe = key_plan::Probe::build(
+                cfg,
+                &ft.crypto,
+                |i| ft.layout[i].is_sync,
+                |i| ft.layout[i].duration,
+                |i| sample_bytes(&ft.layout[i]).map(<[u8]>::to_vec),
+            )?;
+            planner.push(mi, probe)?;
+        }
+        plans.insert(crypto_track.track_id, planner.finish()?);
+    }
+
+    let mut key_sanity_checked: std::collections::BTreeSet<u32> = plans.keys().copied().collect();
+    let mut cbc_scratch = crate::cenc_decrypt::DecryptScratch::default();
+    for (mi, fragment_tracks) in harvested.iter().enumerate() {
         for ft in fragment_tracks {
             let crypto_track = crypto_tracks
                 .iter()
@@ -2849,15 +3017,13 @@ fn decrypt_fragment(
             if crypto_track.tenc.default_is_protected == 0 {
                 continue;
             }
-            let key = key_map
-                .get(&crypto_track.tenc.default_kid)
-                .ok_or(CliError::Flux(crate::Error::InvalidInput(
-                    "no content key for the track's default_KID",
-                )))?;
+            let frag_key = *match plans.get(&ft.track_id) {
+                Some(plan) => plan.key(&key_map, mi),
+                None => key_map.get(&crypto_track.tenc.default_kid),
+            }
+            .ok_or(invalid("no content key for the track's default_KID"))?;
             if ft.layout.len() != ft.crypto.len() {
-                return Err(CliError::Flux(crate::Error::InvalidInput(
-                    "sample count mismatch between trun and senc",
-                )));
+                return Err(invalid("sample count mismatch between trun and senc"));
             }
 
             let sizes: Vec<usize> = ft.layout.iter().map(|l| l.size as usize).collect();
@@ -2876,7 +3042,7 @@ fn decrypt_fragment(
                 decrypt_run_maybe_parallel(
                     crypto_track,
                     &ft.crypto[run_start..run_start + run_len],
-                    key,
+                    &frag_key,
                     &key_map,
                     &mut data[buf_start..buf_end],
                     &sizes[run_start..run_start + run_len],
@@ -2886,25 +3052,36 @@ fn decrypt_fragment(
 
             if key_sanity_check
                 && !key_sanity_checked.contains(&ft.track_id)
-                && let Some(idx) = ft
-                    .layout
-                    .iter()
-                    .zip(ft.crypto.iter())
-                    .position(|(l, e)| e.is_encrypted && l.is_sync)
+                && let Some(cfg) = track_codecs.get(&ft.track_id)
+                && let Some((probe_idx, last_is_frag_end)) = key_sanity::probe_indices(
+                    &ft.crypto,
+                    &ft.layout,
+                    key_sanity::wanted_samples(cfg),
+                )
             {
                 key_sanity_checked.insert(ft.track_id);
-                if let Some(cfg) = track_codecs.get(&ft.track_id) {
-                    let start = usize::try_from(ft.layout[idx].file_offset).unwrap_or(usize::MAX);
-                    let end = start.saturating_add(sizes[idx]);
+                let mut samples: Vec<&[u8]> = Vec::with_capacity(probe_idx.len());
+                let mut durs: Vec<u32> = Vec::with_capacity(probe_idx.len());
+                for &i in &probe_idx {
+                    let start = usize::try_from(ft.layout[i].file_offset).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(sizes[i]);
                     let sample = data
                         .get(start..end)
                         .ok_or_else(|| invalid("sample extends past the end of the data"))?;
-                    if let Err(detail) = key_sanity::check_first_sample(cfg, sample, ffmpeg_path) {
-                        return Err(CliError::KeySanityCheckFailed {
-                            track_id: ft.track_id,
-                            detail,
-                        });
-                    }
+                    samples.push(sample);
+                    durs.push(ft.layout[i].duration);
+                }
+                if let Err(detail) = key_sanity::check_samples_with_durations(
+                    cfg,
+                    &samples,
+                    &durs,
+                    last_is_frag_end,
+                    ffmpeg_path,
+                ) {
+                    return Err(CliError::KeySanityCheckFailed {
+                        track_id: ft.track_id,
+                        detail,
+                    });
                 }
             }
         }
@@ -2998,6 +3175,25 @@ fn try_decrypt_webm(
 #[cfg(feature = "cenc")]
 fn alloc_vec_of_empty<T>(n: usize) -> Vec<Vec<T>> {
     (0..n).map(|_| Vec::new()).collect()
+}
+
+/// Parse every `--key KID:KEY` into a [`KeyMap`](crate::cenc_decrypt::KeyMap). Several
+/// different keys for one KID mean same-KID key rotation: the wrong-key checks pick each
+/// fragment's key, so they cannot be switched off then.
+#[cfg(feature = "cenc")]
+fn build_key_map(keys: &[String]) -> CliResult<crate::cenc_decrypt::KeyMap> {
+    let mut key_map = crate::cenc_decrypt::KeyMap::new();
+    for spec in keys {
+        let (kid, key) = parse_key(spec)?;
+        key_map.add(kid, key);
+    }
+    if key_map.any_multiple_keys() && !key_sanity_check_enabled() {
+        return Err(invalid(
+            "--skip-key-sanity-check cannot be used when one KID has several --key values: the \
+             checks are what picks each fragment's key",
+        ));
+    }
+    Ok(key_map)
 }
 
 #[cfg(feature = "cenc")]

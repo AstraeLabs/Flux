@@ -8,8 +8,8 @@ Small CENC files made by three independent encryptors from the same synthetic so
 
 `manifest.json` holds, per file, the key, the first `tfdt`, and `packet_md5`: the md5 of the clear packets as produced by
 **Bento4's `mp4decrypt`** (`ffmpeg -c copy -f md5`), i.e. an oracle that is not flux; for the `gpac_*` files it is the md5 of the clear source packets. `wrong_key_refused` records whether a
-wrong key is rejected up front; the HEVC files are `false` because the first-sample decode check cannot see a garbage
-HEVC slice (libavcodec stays silent), so there a wrong key is only caught by decoding further.
+wrong key is rejected up front (six fixed wrong keys, checked in-process, no ffmpeg needed); it is `false` only for the
+two files with a second KID, `gpac_keyroll10_avc` and `gpac_av_twokeys`.
 
 Variants: cenc / cens / cbc1 / cbcs, 8- and 16-byte IVs, avc1 / hvc1 / hev1, AAC / AC-3 / E-AC-3, 64-bit `tfdt` (> 2^32),
 no `sidx`, 1 s clear lead, a second KID.

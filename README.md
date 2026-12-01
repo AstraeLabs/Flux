@@ -44,16 +44,16 @@ Only `--key` values matter for decryption: keys are never read from environment 
 | `-d, --dump` | Print track metadata and exit. |
 | `-j, --json` | With `--dump`: pretty JSON output. |
 | `--extract-text` | Extract a `wvtt` track to `.vtt` (needs `-o`; use `--tracks` if several). |
-| `--key <KID:KEY>` | Content key, repeatable. |
+| `--key <KID:KEY>` | Content key, repeatable. The same KID may be given more than once when the service changes the key without changing the KID (see [Several keys for one KID](#several-keys-for-one-kid)). |
 | `--fragments-info <INIT>` | Decrypt a bare fragment using this init segment. |
-| `--in-place` | Decrypt a fragmented MP4 (or the `--chunks` set) where it is. The result is a clear fragmented MP4 of the same size: samples are decrypted at their own offsets, `senc`/`saiz`/`saio`/`sinf`/`pssh` become `free`. No `-o`. Destructive: an interrupted run leaves a half-decrypted file, so use it on disposable downloads. The wrong-key check runs before anything is written, and the init is patched last. Does not support `--tracks`. |
+| `--in-place` | Decrypt a fragmented MP4 (or the `--chunks` set) where it is. The result is a clear fragmented MP4 of the same size: samples are decrypted at their own offsets, `senc`/`saiz`/`saio`/`sinf`/`pssh` become `free`. A `trun` without a data offset (valid, written by GPAC, but misread by ffmpeg) gets an explicit one, using room from the freed `senc`. No `-o`. Destructive: an interrupted run leaves a half-decrypted file, so use it on disposable downloads. The wrong-key check runs before anything is written, and the init is patched last. Does not support `--tracks`. |
 | `--chunks <DIR>` | Read the `seg_<n>.mp4` files of `DIR` as one concatenated input (numbering must have no gaps). With `-o` the output is the decrypted fragmented MP4 (not progressive); with `--in-place` the chunks are rewritten. |
-| `-o -` | With `--chunks` or a single fragmented input: stream the decrypted fMP4 to stdout, e.g. `flux --chunks DIR --key K -o - \| ffmpeg -f mp4 -i - -c copy out.mkv` (give ffmpeg `-f mp4`, it cannot probe a pipe reliably). No merge step and no temporary file. Refused when stdout is a terminal. A wrong key, truncated chunks or an IV-in-`mdat` fragment are refused up front: non-zero exit and nothing on stdout. An I/O error half way through also exits non-zero but leaves a truncated stream, so always check the exit status of both ends of the pipe. |
+| `-o -` | With `--chunks` or a single fragmented input: stream the decrypted fMP4 to stdout, e.g. `flux --chunks DIR --key K -o - \| ffmpeg -f mp4 -i - -c copy out.mkv` (give ffmpeg `-f mp4`, it cannot probe a pipe reliably), or `flux in.mp4 --key K -o - \| ...` for a single file. No merge step and no temporary file. Not with `--fragments-info`, `-f` or `--tracks`; a non-fragmented input needs `-o FILE.mp4`. Refused when stdout is a terminal. A wrong key, truncated chunks or an IV-in-`mdat` fragment are refused up front: non-zero exit and nothing on stdout. An I/O error half way through also exits non-zero but leaves a truncated stream, so always check the exit status of both ends of the pipe. |
 | `--tfdt-rebase` | With `--chunks`/`--in-place`/`-o -`: subtract the first fragment's `tfdt` from every fragment, so the timeline starts at 0 (what a live-decrypted track needs before muxing). Done while the bytes stream by, so there is no second pass over the file. |
-| `--ffmpeg-path <PATH>` | `ffmpeg` binary used for the wrong-key check (default: `ffmpeg` on `PATH`). |
+| `--ffmpeg-path <PATH>` | `ffmpeg` binary the wrong-key check falls back to for streams it cannot parse itself (default: `ffmpeg` on `PATH`). |
 | `--tfdt-base <N>` | With `--fragments-info`: subtract `N` from the decrypted fragment's `tfdt` (clamped at 0), so one-segment-per-job live decryption zeroes the timeline too. |
 | `--key-sanity-check` | Run the wrong-key check on a `--fragments-info` job. |
-| `--skip-key-sanity-check` | Skip the post-decrypt wrong-key check. |
+| `--skip-key-sanity-check` | Skip the wrong-key check. Refused when a KID has several `--key` values, because the check is what picks the key. |
 | `--writer-buf-kb <KB>` | Output buffer size (default 64). |
 | `--parallel-decrypt-min-kb <KB>` | Size above which decryption is split across threads (default 512). |
 | `--io-depth <N>` | Windows overlapped-read queue depth (default 8, ignored elsewhere). |
@@ -64,19 +64,34 @@ Only `--key` values matter for decryption: keys are never read from environment 
 
 There are no environment variables. Exit code is `0` on success and `1` on any error.
 
-The wrong-key check runs `ffmpeg` on the first decrypted samples, because CENC has no integrity check and a wrong key yields garbage of the same size. It needs `ffmpeg` on `PATH` (or `--ffmpeg-path`), and is on by default for normal decrypts. What it can prove depends on the codec:
+CENC has no integrity check: a wrong key yields garbage of the same size. So before writing anything Flux decrypts the first samples of each protected track and checks that the result is valid media. The check is on by default. Most streams are parsed in-process; `ffmpeg` (`PATH` or `--ffmpeg-path`) is only a fallback for stream variants the built-in parsers do not handle, and when it is missing those are left unchecked.
 
-| Codec | Check | Reliability (measured, wrong key) |
+| Codec | Check | Wrong keys accepted (measured) |
 |---|---|---|
-| H.264 | test decode of the sync sample | caught every time |
-| AAC | ADTS-wrapped test decode of 8 samples | caught every time |
-| AC-3 / E-AC-3 | `0x0B77` syncword on 4 samples | caught every time (miss probability 2^-16 per sample) |
-| HEVC | test decode of the first 25 samples | probabilistic: libavcodec often decodes garbage CABAC data without a message, so some wrong keys pass |
-| AV1, VP9, Opus, DTS, ... | none | not checked |
+| H.264 (CABAC) | built-in walk of the keyframe's I slices | 0 of 18,000 (9 files: cenc, cens, cbc1, cbcs; Main with slices, High) |
+| HEVC | built-in walk of the keyframe (slices, tiles, WPP, 10-bit) | 0 of 13,000 (7 files) |
+| AV1 | built-in walk of the keyframe's tiles | 0 of 6,000 (libaom, SVT-AV1, rav1e; with tiles) |
+| VP9 | keyframe header, compressed header and tile start | 0 of 4,000 (1 and 2 tiles) |
+| AAC, HE-AAC, 1 or 2 channels | in-process decode of 16 frames, each starting with a channel element | 0 of 9,000 (3 files, cenc and cbcs) |
+| AAC, HE-AAC, more channels | each of 16 frames must start with a channel element (this can only reject), then `ffmpeg` test decode | 0 of 6,000 got past the first step (5.1 AAC-LC and HE-AAC); `ffmpeg` accepted 0 of 300 |
+| AC-3 / E-AC-3 | `0x0B77` syncword on 4 samples | 0 of 4,000 (miss probability 2^-16 per sample) |
+| H.264 CAVLC / MBAFF / PAFF / 4:2:2, HEVC SCC, AV1 with `allow_intrabc`, VVC | `ffmpeg` test decode | not measured; libavcodec can decode garbage without a message |
+| Opus, FLAC, DTS, TrueHD, MP3, AC-4, MPEG-H | built-in header / TOC / CRC check | not measured |
 
-For HEVC (and the codecs without a check) verify the result by decoding some of the output, for instance the last seconds with `ffmpeg -sseof -4 -i out.mp4 -f null -`.
+Measured with random keys on the files in `flux/tests/fixtures`, one trial per fragment and key (`FLUX_WRONG_KEYS=1000 cargo test -p flux --all-features --lib native_checks_accept -- --nocapture`). For the rows marked "not measured", verify the result by decoding some of the output, for instance the last seconds with `ffmpeg -sseof -4 -i out.mp4 -f null -`.
 
 A fragment whose samples use different keys (`seig` sample groups, key rotation) is decrypted with the key of each sample's group. Every KID it names has to be given with `--key`; a missing one is an error, never a silent fallback to the track's key.
+
+### Several keys for one KID
+
+Some services change the key during a stream but keep the same KID, so nothing in the file says which key a fragment uses. Give every key with its own `--key KID:KEY` (same KID, any order). Before writing anything, Flux test-decodes each fragment with the candidate keys and picks the one that gives valid media:
+
+* A verdict from a built-in check is trusted on its own. A verdict from `ffmpeg` counts only when exactly one key passes.
+* A video fragment that does not contain a keyframe (low-latency CMAF parts) cannot be test-decoded. It takes the key of the checked fragments around it. If those two keys differ, Flux cannot tell where the change happened and stops with an error rather than guess.
+* A fragment that none of the keys decodes is an error.
+* Nothing is written until every fragment has a key. On failure, `-o` leaves no output file and `--in-place` leaves the input untouched.
+
+This works with `-o` (fragmented and non-fragmented input), `--chunks`, `-o -` and `--in-place`. `--skip-key-sanity-check` is refused in this case. One change goes unnoticed: if the key switches and then switches back between two keyframes that use the same key. Packagers change keys at segment boundaries, which this handles.
 
 Inputs carrying a `4snf` box (FairPlay-style SAMPLE-AES, not CENC) are refused.
 

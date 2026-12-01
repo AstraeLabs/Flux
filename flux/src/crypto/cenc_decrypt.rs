@@ -21,15 +21,16 @@ use crate::movie_fragment::{
 
 const KEY_LEN: usize = 16;
 
-/// Content keys indexed by KID. Key bytes are wiped on drop and never printed.
+/// Content keys indexed by KID. Multiple keys per KID are supported (for same-KID key rotation);
+/// key bytes are wiped on drop and never printed.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeyMap {
-    keys: BTreeMap<[u8; KEY_LEN], zeroize::Zeroizing<[u8; KEY_LEN]>>,
+    keys: BTreeMap<[u8; KEY_LEN], Vec<zeroize::Zeroizing<[u8; KEY_LEN]>>>,
 }
 
 impl core::fmt::Debug for KeyMap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        struct Kids<'a>(&'a BTreeMap<[u8; KEY_LEN], zeroize::Zeroizing<[u8; KEY_LEN]>>);
+        struct Kids<'a>(&'a BTreeMap<[u8; KEY_LEN], Vec<zeroize::Zeroizing<[u8; KEY_LEN]>>>);
         impl core::fmt::Debug for Kids<'_> {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 let mut l = f.debug_list();
@@ -48,8 +49,9 @@ impl core::fmt::Debug for KeyMap {
                 Ok(())
             }
         }
+        let total: usize = self.keys.values().map(Vec::len).sum();
         f.debug_struct("KeyMap")
-            .field("keys", &self.keys.len())
+            .field("keys", &total)
             .field("kids", &Kids(&self.keys))
             .finish()
     }
@@ -63,16 +65,51 @@ impl KeyMap {
     }
 
     pub fn with_key(mut self, kid: [u8; KEY_LEN], key: [u8; KEY_LEN]) -> Self {
-        self.keys.insert(kid, zeroize::Zeroizing::new(key));
+        self.insert(kid, key);
+        self
+    }
+
+    /// Append a candidate key for `kid` without replacing earlier keys for the same KID.
+    pub fn with_extra_key(mut self, kid: [u8; KEY_LEN], key: [u8; KEY_LEN]) -> Self {
+        self.add(kid, key);
         self
     }
 
     pub fn insert(&mut self, kid: [u8; KEY_LEN], key: [u8; KEY_LEN]) {
-        self.keys.insert(kid, zeroize::Zeroizing::new(key));
+        self.keys
+            .insert(kid, alloc::vec![zeroize::Zeroizing::new(key)]);
+    }
+
+    /// Add a candidate key for `kid`, keeping any existing keys for the same KID (deduplicated).
+    pub fn add(&mut self, kid: [u8; KEY_LEN], key: [u8; KEY_LEN]) {
+        let slot = self.keys.entry(kid).or_default();
+        if !slot.iter().any(|k| **k == key) {
+            slot.push(zeroize::Zeroizing::new(key));
+        }
     }
 
     pub fn get(&self, kid: &[u8; KEY_LEN]) -> Option<&[u8; KEY_LEN]> {
-        self.keys.get(kid).map(|k| &**k)
+        self.keys.get(kid).and_then(|v| v.first()).map(|k| &**k)
+    }
+
+    /// All candidate keys registered for `kid`, in insertion order.
+    pub fn get_all(&self, kid: &[u8; KEY_LEN]) -> impl ExactSizeIterator<Item = &[u8; KEY_LEN]> {
+        self.keys
+            .get(kid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|k| &**k)
+    }
+
+    /// Whether `kid` has more than one candidate key registered (same-KID key rotation).
+    pub fn has_multiple_keys(&self, kid: &[u8; KEY_LEN]) -> bool {
+        self.keys.get(kid).is_some_and(|v| v.len() > 1)
+    }
+
+    /// Whether any KID in this map has more than one candidate key.
+    pub fn any_multiple_keys(&self) -> bool {
+        self.keys.values().any(|v| v.len() > 1)
     }
 }
 
@@ -1420,9 +1457,18 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 expected: "enca entry for mha1/mha2/mhm1/mhm2 original_format",
             })?;
             let mha = crate::init_segment::MhaSampleEntry::parse(entry)?;
-            let config = crate::mpegh::MHADecoderConfigurationRecord::parse(
-                crate::media::config_box_body(&mha.config_boxes, &crate::mpegh::MHAC_FOURCC)?,
-            )?;
+            let is_multi_stream = matches!(&original_format, b"mhm1" | b"mhm2");
+            let config = match crate::media::config_box_body(
+                &mha.config_boxes,
+                &crate::mpegh::MHAC_FOURCC,
+            ) {
+                Ok(body) => crate::mpegh::MHADecoderConfigurationRecord::parse(body)?,
+                Err(_) if is_multi_stream => {
+                    // ISO/IEC 23008-3 §20.6: mhaC is optional for mhm1/mhm2 (in-band MHAS config).
+                    crate::mpegh::MHADecoderConfigurationRecord::new(0, 0, Vec::new())
+                }
+                Err(e) => return Err(e),
+            };
             CodecConfig::MpegH {
                 config,
                 channel_count: mha.channelcount,
@@ -1706,7 +1752,7 @@ fn demux_protected(file: &[u8]) -> Result<Media> {
                 .and_then(|s| crate::timing::TimeToSampleBox::parse(s).ok())
                 .map(|stts| crate::container::progressive_demux::expand_stts(&stts, sizes.len()))
                 .transpose()?
-                .unwrap_or_else(|| vec![0u32; sizes.len()]);
+                .unwrap_or_else(|| alloc::vec![0u32; sizes.len()]);
 
             let composition_offsets: Vec<i32> = find_box(stbl, b"ctts")
                 .and_then(|c| crate::timing::CompositionOffsetBox::parse(c).ok())
@@ -1714,7 +1760,7 @@ fn demux_protected(file: &[u8]) -> Result<Media> {
                     crate::container::progressive_demux::expand_ctts(Some(&ctts), sizes.len())
                 })
                 .transpose()?
-                .unwrap_or_else(|| vec![0i32; sizes.len()]);
+                .unwrap_or_else(|| alloc::vec![0i32; sizes.len()]);
 
             let mut samples = Vec::with_capacity(sizes.len());
             let mut dts_cursor: i64 = 0;
@@ -2949,6 +2995,26 @@ mod hardening_tests {
         );
         assert!(!dbg.contains("167"), "key bytes leaked as decimal: {dbg}");
         assert_eq!(map.get(&kid), Some(&key));
+    }
+
+    #[test]
+    fn keymap_multi_key_per_kid_dedups_and_redacts() {
+        let kid = [0x22u8; 16];
+        let k1 = [0xB1u8; 16];
+        let k2 = [0xC2u8; 16];
+        let mut map = KeyMap::new();
+        map.add(kid, k1);
+        map.add(kid, k2);
+        map.add(kid, k1); // duplicate ignored
+        assert!(map.has_multiple_keys(&kid));
+        assert!(map.any_multiple_keys());
+        assert_eq!(map.get(&kid), Some(&k1));
+        let all: Vec<&[u8; 16]> = map.get_all(&kid).collect();
+        assert_eq!(all, vec![&k1, &k2]);
+        let dbg = format!("{map:?}");
+        assert!(dbg.contains("keys: 2"));
+        assert!(!dbg.to_lowercase().contains("b1"));
+        assert!(!dbg.to_lowercase().contains("c2"));
     }
 
     #[test]

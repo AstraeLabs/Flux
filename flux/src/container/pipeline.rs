@@ -518,14 +518,27 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             sample_rate,
             sample_size,
         } => {
-            let mhac_opaque = config_box(&MHAC_FOURCC, config)?;
+            let (codec_type, config_boxes) = if config.mpegh3da_config.is_empty()
+                && config.mpegh3da_profile_level_indication == 0
+                && config.reference_channel_layout == 0
+            {
+                (crate::mpegh::MHM1_FOURCC, alloc::vec::Vec::new())
+            } else {
+                let mhac_opaque = config_box(&MHAC_FOURCC, config)?;
+                let fourcc = if config.mpegh3da_config.is_empty() {
+                    crate::mpegh::MHM1_FOURCC
+                } else {
+                    crate::mpegh::MHA1_FOURCC
+                };
+                (fourcc, vec![mhac_opaque])
+            };
             let entry = SampleEntryVariant::Mha(Box::new(MhaSampleEntry {
-                codec_type: crate::mpegh::MHA1_FOURCC,
+                codec_type,
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![mhac_opaque],
+                config_boxes,
             }));
             (
                 entry,

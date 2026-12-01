@@ -8,8 +8,8 @@ use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
 use super::{
-    CliError, CliResult, MAX_SINGLE_READ, decrypt_run_maybe_parallel, invalid, key_sanity,
-    key_sanity_check_enabled, parse_key, profile_enabled, split_into_contiguous_runs,
+    CliError, CliResult, MAX_SINGLE_READ, build_key_map, decrypt_run_maybe_parallel, invalid,
+    key_plan, key_sanity, key_sanity_check_enabled, profile_enabled, split_into_contiguous_runs,
     writer_buf_capacity,
 };
 use crate::cenc_decrypt::{self, KeyMap};
@@ -301,6 +301,119 @@ fn neutralize_moof(moof: &mut [u8]) {
     }
 }
 
+/// ffmpeg (seen with 9.0) misplaces the samples of a `trun` that has no data_offset, although
+/// ISO/IEC 14496-12 says such a run starts where the previous one ended (GPAC writes them): it
+/// reads the `mdat` header as sample data. Give every such run an explicit data_offset, paid
+/// for by a `free` box that [`neutralize_moof`] left in the same `traf`, so the moof keeps its
+/// size and every other offset stays valid. `sample_offsets` holds, per track, the file offset
+/// of each sample of this fragment in trun order. Nothing changes when no run needs it, or
+/// when the base offset or the room for it is missing.
+fn make_run_offsets_explicit(
+    moof: &mut [u8],
+    moof_off: u64,
+    sample_offsets: &BTreeMap<u32, Vec<u64>>,
+) {
+    let Some(&(off, size, _, hdr)) = children(moof, 0, moof.len()).first() else {
+        return;
+    };
+    let mut first_traf = true;
+    for (toff, tsize, tty, thdr) in children(moof, off + hdr, off + size) {
+        if &tty != b"traf" {
+            continue;
+        }
+        let first = std::mem::replace(&mut first_traf, false);
+        let body = toff + thdr..toff + tsize;
+        if let Some(new) =
+            explicit_run_offsets(&moof[body.clone()], moof_off, first, sample_offsets)
+        {
+            moof[body].copy_from_slice(&new);
+        }
+    }
+}
+
+/// The `traf` body with explicit trun data_offsets, or `None` to leave it as it is.
+fn explicit_run_offsets(
+    body: &[u8],
+    moof_off: u64,
+    first_traf: bool,
+    sample_offsets: &BTreeMap<u32, Vec<u64>>,
+) -> Option<Vec<u8>> {
+    const BASE_DATA_OFFSET_PRESENT: u32 = 0x1;
+    const DEFAULT_BASE_IS_MOOF: u32 = 0x2_0000;
+    const DATA_OFFSET_PRESENT: u32 = 0x1;
+    let be32 = |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+    let kids = children(body, 0, body.len());
+    if kids.iter().map(|k| k.1).sum::<usize>() != body.len() {
+        return None;
+    }
+    let &(tf, tf_size, _, tf_hdr) = kids.iter().find(|k| &k.2 == b"tfhd")?;
+    if tf_size < tf_hdr + 8 {
+        return None;
+    }
+    let tf_flags = be32(tf + tf_hdr) & 0xff_ffff;
+    let track_id = be32(tf + tf_hdr + 4);
+    // Where data offsets count from (ISO/IEC 14496-12 8.8.7.1).
+    let base = if tf_flags & BASE_DATA_OFFSET_PRESENT != 0 {
+        if tf_size < tf_hdr + 16 {
+            return None;
+        }
+        u64::from_be_bytes(body[tf + tf_hdr + 8..tf + tf_hdr + 16].try_into().unwrap())
+    } else if tf_flags & DEFAULT_BASE_IS_MOOF != 0 || first_traf {
+        moof_off
+    } else {
+        return None; // base is the end of the previous traf's data: not tracked here
+    };
+    let offsets = sample_offsets.get(&track_id)?;
+
+    let mut patches: Vec<(usize, i32)> = Vec::new(); // (child index, data_offset)
+    let mut sample = 0usize;
+    for (ci, &(o, s, t, h)) in kids.iter().enumerate() {
+        if &t != b"trun" {
+            continue;
+        }
+        if h != BOX_HDR || s < h + 8 {
+            return None;
+        }
+        let count = be32(o + h + 4) as usize;
+        if be32(o + h) & DATA_OFFSET_PRESENT == 0 && count > 0 {
+            let rel = i64::try_from(*offsets.get(sample)?).ok()? - i64::try_from(base).ok()?;
+            patches.push((ci, i32::try_from(rel).ok()?));
+        }
+        sample += count;
+    }
+    if patches.is_empty() || sample != offsets.len() {
+        return None;
+    }
+    let need = 4 * patches.len();
+    // A free box that can give `need` bytes: shrunk, or dropped when exactly that big.
+    let donor = kids.iter().position(|&(_, s, t, h)| {
+        &t == b"free" && h == BOX_HDR && (s == need || s >= need + BOX_HDR)
+    })?;
+
+    let mut out = Vec::with_capacity(body.len());
+    for (ci, &(o, s, _, h)) in kids.iter().enumerate() {
+        if ci == donor {
+            let left = s - need;
+            if left > 0 {
+                out.extend_from_slice(&(left as u32).to_be_bytes());
+                out.extend_from_slice(b"free");
+                out.resize(out.len() + left - BOX_HDR, 0);
+            }
+        } else if let Some(&(_, rel)) = patches.iter().find(|p| p.0 == ci) {
+            out.extend_from_slice(&((s + 4) as u32).to_be_bytes());
+            out.extend_from_slice(b"trun");
+            out.extend_from_slice(&(be32(o + h) | DATA_OFFSET_PRESENT).to_be_bytes());
+            out.extend_from_slice(&body[o + h + 4..o + h + 8]); // sample_count
+            out.extend_from_slice(&rel.to_be_bytes());
+            out.extend_from_slice(&body[o + h + 8..o + s]);
+        } else {
+            out.extend_from_slice(&body[o..o + s]);
+        }
+    }
+    debug_assert_eq!(out.len(), body.len());
+    Some(out)
+}
+
 /// Clear the protection signalling of the init: `pssh` -> `free`, `encv`/`enca` -> original
 /// format, `sinf` -> `free`. Returns how many sample entries were restored.
 fn patch_init(head: &mut [u8]) -> usize {
@@ -463,15 +576,20 @@ struct Ctx<'a> {
     keys: &'a BTreeMap<u32, [u8; 16]>,
     /// Every key given on the command line: a fragment that rotates keys names the KID per sample.
     all_keys: &'a KeyMap,
+    /// Per-fragment key choice (by moof index) for tracks whose KID has several keys.
+    plans: &'a BTreeMap<u32, key_plan::KeyPlan>,
     codecs: &'a BTreeMap<u32, crate::CodecConfig>,
     ffmpeg: Option<&'a Path>,
 }
 
-/// Decrypt every protected sample of the fragment held in `region` (which starts at the moof)
-/// and neutralize its encryption boxes. `pending` holds the tracks whose first sync sample
-/// still has to pass the wrong-key check; they are removed as they pass.
+/// Decrypt every protected sample of fragment `region_idx`, held in `region` (which starts at
+/// the moof), and neutralize its encryption boxes. `pending` holds the single-key tracks whose
+/// first sync sample still has to pass the wrong-key check; they are removed as they pass.
+/// Tracks with several keys for their KID use the key their plan chose for this fragment.
+#[allow(clippy::too_many_arguments)]
 fn process_region(
     ctx: &Ctx,
+    region_idx: usize,
     region_off: u64,
     moof_size: usize,
     region: &mut [u8],
@@ -492,8 +610,17 @@ fn process_region(
         ctx.trex,
         None,
     )?;
+    let sample_offsets: BTreeMap<u32, Vec<u64>> = fragments
+        .iter()
+        .map(|ft| {
+            (
+                ft.track_id,
+                ft.layout.iter().map(|l| l.file_offset).collect(),
+            )
+        })
+        .collect();
     for ft in fragments {
-        let Some(key) = ctx.keys.get(&ft.track_id) else {
+        let Some(&default_key) = ctx.keys.get(&ft.track_id) else {
             continue;
         };
         let crypto_track = ctx
@@ -505,6 +632,13 @@ fn process_region(
             return Err(invalid("sample count mismatch between trun and senc"));
         }
         let sizes: Vec<usize> = ft.layout.iter().map(|l| l.size as usize).collect();
+        let frag_key = match ctx.plans.get(&ft.track_id) {
+            Some(plan) => *plan
+                .key(ctx.all_keys, region_idx)
+                .ok_or_else(|| invalid("no planned key for a fragment"))?,
+            None => default_key,
+        };
+
         for (rs, rl) in split_into_contiguous_runs(&ft.layout) {
             let run_bytes: usize = sizes[rs..rs + rl].iter().sum();
             let start = ft.layout[rs]
@@ -523,7 +657,7 @@ fn process_region(
             decrypt_run_maybe_parallel(
                 crypto_track,
                 &ft.crypto[rs..rs + rl],
-                key,
+                &frag_key,
                 ctx.all_keys,
                 &mut region[start..end],
                 &sizes[rs..rs + rl],
@@ -531,35 +665,106 @@ fn process_region(
             )?;
         }
         if pending.contains(&ft.track_id)
-            && let Some(idx) = ft
-                .layout
-                .iter()
-                .zip(ft.crypto.iter())
-                .position(|(l, e)| e.is_encrypted && l.is_sync)
+            && let Some(cfg) = ctx.codecs.get(&ft.track_id)
+            && let Some((probe_idx, last_is_frag_end)) =
+                key_sanity::probe_indices(&ft.crypto, &ft.layout, key_sanity::wanted_samples(cfg))
         {
             pending.remove(&ft.track_id);
-            if let Some(cfg) = ctx.codecs.get(&ft.track_id) {
-                // Video is judged on one sync sample; audio on the first few encrypted ones.
-                let wanted = key_sanity::wanted_samples(cfg);
-                let samples: Vec<&[u8]> = (idx..ft.layout.len())
-                    .filter(|&i| ft.crypto[i].is_encrypted)
-                    .take(wanted)
-                    .map(|i| {
-                        let start = (ft.layout[i].file_offset - region_off) as usize;
-                        &region[start..start + sizes[i]]
-                    })
-                    .collect();
-                if let Err(detail) = key_sanity::check_samples(cfg, &samples, ctx.ffmpeg) {
-                    return Err(CliError::KeySanityCheckFailed {
-                        track_id: ft.track_id,
-                        detail,
-                    });
-                }
+            let samples: Vec<&[u8]> = probe_idx
+                .iter()
+                .map(|&i| {
+                    let start = (ft.layout[i].file_offset - region_off) as usize;
+                    &region[start..start + sizes[i]]
+                })
+                .collect();
+            let durs: Vec<u32> = probe_idx.iter().map(|&i| ft.layout[i].duration).collect();
+            if let Err(detail) = key_sanity::check_samples_with_durations(
+                cfg,
+                &samples,
+                &durs,
+                last_is_frag_end,
+                ctx.ffmpeg,
+            ) {
+                return Err(CliError::KeySanityCheckFailed {
+                    track_id: ft.track_id,
+                    detail,
+                });
             }
         }
     }
     neutralize_moof(&mut region[..moof_size]);
+    make_run_offsets_explicit(&mut region[..moof_size], region_off, &sample_offsets);
     Ok(())
+}
+
+/// Read-only pass over every fragment: for each track whose KID has several keys, decide the
+/// key of every fragment (by moof index) from its probe samples, before anything is written.
+#[allow(clippy::too_many_arguments)]
+fn plan_keys(
+    set: &ChunkSet,
+    moofs: &[&Bx],
+    crypto_tracks: &[cenc_decrypt::TrackCrypto],
+    target_ids: &[u32],
+    trex: &BTreeMap<u32, cenc_decrypt::TrexDefaults>,
+    key_map: &KeyMap,
+    codecs: &BTreeMap<u32, crate::CodecConfig>,
+    ffmpeg: Option<&Path>,
+) -> CliResult<BTreeMap<u32, key_plan::KeyPlan>> {
+    let mut planners: BTreeMap<u32, key_plan::KeyPlanner> = crypto_tracks
+        .iter()
+        .filter_map(|t| {
+            let cfg = codecs.get(&t.track_id)?;
+            key_plan::KeyPlanner::for_track(key_map, t, cfg, ffmpeg).map(|p| (t.track_id, p))
+        })
+        .collect();
+    if planners.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut dts = BTreeMap::new();
+    let mut moof_buf = Vec::new();
+    for (mi, m) in moofs.iter().enumerate() {
+        moof_buf.resize(m.size as usize, 0);
+        set.read_at(m.offset, &mut moof_buf)?;
+        let fragments = cenc_decrypt::harvest_fragment(
+            m.offset,
+            &moof_buf,
+            crypto_tracks,
+            target_ids,
+            &mut dts,
+            trex,
+            None,
+        )?;
+        for ft in fragments {
+            let (Some(planner), Some(cfg)) =
+                (planners.get_mut(&ft.track_id), codecs.get(&ft.track_id))
+            else {
+                continue;
+            };
+            if ft.layout.len() != ft.crypto.len() {
+                return Err(invalid("sample count mismatch between trun and senc"));
+            }
+            let probe = key_plan::Probe::build(
+                cfg,
+                &ft.crypto,
+                |i| ft.layout[i].is_sync,
+                |i| ft.layout[i].duration,
+                |i| {
+                    let l = &ft.layout[i];
+                    if u64::from(l.size) > MAX_SINGLE_READ {
+                        return Err(invalid("a sample is too large"));
+                    }
+                    let mut b = vec![0u8; l.size as usize];
+                    set.read_at(l.file_offset, &mut b)?;
+                    Ok(b)
+                },
+            )?;
+            planner.push(mi, probe)?;
+        }
+    }
+    planners
+        .into_iter()
+        .map(|(id, p)| Ok((id, p.finish()?)))
+        .collect()
 }
 
 pub(super) fn decrypt_fmp4(
@@ -581,7 +786,7 @@ pub(super) fn decrypt_fmp4(
     let moofs: Vec<&Bx> = boxes.iter().filter(|b| &b.ty == b"moof").collect();
     let Some(first_moof) = moofs.first() else {
         return Err(invalid(
-            "no moof box: --in-place/--chunks need a fragmented MP4",
+            "no moof box: --in-place, --chunks and -o - need a fragmented MP4 (for this input use -o FILE.mp4)",
         ));
     };
     if moov.offset >= first_moof.offset {
@@ -622,11 +827,7 @@ pub(super) fn decrypt_fmp4(
     {
         return Err(invalid("no protected track found (already decrypted?)"));
     }
-    let mut key_map = KeyMap::new();
-    for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.insert(kid, key);
-    }
+    let key_map = build_key_map(keys)?;
     let mut track_keys: BTreeMap<u32, [u8; 16]> = BTreeMap::new();
     for t in &crypto_tracks {
         if t.tenc.default_is_protected == 0 {
@@ -641,12 +842,29 @@ pub(super) fn decrypt_fmp4(
         track_keys.insert(t.track_id, *key);
     }
     let target_ids: Vec<u32> = crypto_tracks.iter().map(|t| t.track_id).collect();
+    let plans = plan_keys(
+        set,
+        &moofs,
+        &crypto_tracks,
+        &target_ids,
+        &trex,
+        &key_map,
+        &codecs,
+        ffmpeg_path,
+    )?;
+    if profile && !plans.is_empty() {
+        eprintln!(
+            "[profile] inplace per-fragment key plan (several keys for one KID): {:?}",
+            t0.elapsed()
+        );
+    }
     let ctx = Ctx {
         crypto_tracks: &crypto_tracks,
         target_ids: &target_ids,
         trex: &trex,
         keys: &track_keys,
         all_keys: &key_map,
+        plans: &plans,
         codecs: &codecs,
         ffmpeg: ffmpeg_path,
     };
@@ -669,9 +887,14 @@ pub(super) fn decrypt_fmp4(
         Ok(buf)
     };
 
-    // Wrong-key check before anything is written: decrypt the first fragments in memory only.
+    // Wrong-key check of the single-key tracks before anything is written: decrypt the first
+    // fragments in memory only. (Several-key tracks were checked fragment by fragment above.)
     if key_sanity_check_enabled() {
-        let mut pending: BTreeSet<u32> = track_keys.keys().copied().collect();
+        let mut pending: BTreeSet<u32> = track_keys
+            .keys()
+            .filter(|id| !plans.contains_key(id))
+            .copied()
+            .collect();
         let mut dts = BTreeMap::new();
         let mut scratch = cenc_decrypt::DecryptScratch::default();
         for (i, m) in moofs.iter().enumerate().take(PREFLIGHT_MAX_REGIONS) {
@@ -681,6 +904,7 @@ pub(super) fn decrypt_fmp4(
             let mut buf = read_region(i)?;
             process_region(
                 &ctx,
+                i,
                 m.offset,
                 m.size as usize,
                 &mut buf,
@@ -774,6 +998,7 @@ pub(super) fn decrypt_fmp4(
             let t = Instant::now();
             if let Err(e) = process_region(
                 &ctx,
+                i,
                 m.offset,
                 m.size as usize,
                 &mut buf,
