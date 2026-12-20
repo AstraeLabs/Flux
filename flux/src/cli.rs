@@ -630,11 +630,19 @@ fn sample_key<'a>(
     entry: &crate::cenc::SampleEncryptionEntry,
     track_key: &'a [u8; 16],
     keys: &'a crate::cenc_decrypt::KeyMap,
+    allow_track_fallback: bool,
 ) -> Result<&'a [u8; 16], crate::Error> {
     match entry.explicit_kid {
-        Some(kid) => keys.get(&kid).ok_or(crate::Error::InvalidInput(
-            "no content key for this sample's seig key_id",
-        )),
+        Some(kid) => keys
+            .get(&kid)
+            .or(if allow_track_fallback {
+                Some(track_key)
+            } else {
+                None
+            })
+            .ok_or(crate::Error::InvalidInput(
+                "no content key for this sample's seig key_id",
+            )),
         None => Ok(track_key),
     }
 }
@@ -662,6 +670,7 @@ fn decrypt_run_maybe_parallel(
         .map(|n| n.get())
         .unwrap_or(1);
 
+    let zero_default_kid = crypto_track.tenc.default_kid == [0u8; 16];
     if n_threads <= 1 || total < parallel_decrypt_threshold() || sizes.len() < n_threads {
         let mut pos = 0usize;
         for (i, &size) in sizes.iter().enumerate() {
@@ -671,7 +680,7 @@ fn decrypt_run_maybe_parallel(
                 crypto_track.scheme,
                 &crypto_track.tenc,
                 &entries[i],
-                sample_key(&entries[i], key, keys)?,
+                sample_key(&entries[i], key, keys, zero_default_kid)?,
                 sample,
                 scratch,
             )?;
@@ -700,7 +709,7 @@ fn decrypt_run_maybe_parallel(
             s.spawn(move || {
                 let mut scratch = crate::cenc_decrypt::DecryptScratch::default();
                 for (sample, entry) in group.into_iter().zip(entry_group.iter()) {
-                    let result = sample_key(entry, key, keys).and_then(|k| {
+                    let result = sample_key(entry, key, keys, zero_default_kid).and_then(|k| {
                         crate::cenc_decrypt::decrypt_sample_slice(
                             crypto_track.scheme,
                             &crypto_track.tenc,
@@ -1930,7 +1939,7 @@ fn stream_decrypt_to_progressive_mp4(
 
     let moov_bytes = read_region(&mut file, moov_box.offset, moov_box.size)?;
     let (movie_timescale, specs) = cenc_decrypt::harvest_moov_track_specs(&moov_bytes)?;
-    let crypto_tracks = cenc_decrypt::harvest_moov_crypto(&moov_bytes)?;
+    let mut crypto_tracks = cenc_decrypt::harvest_moov_crypto(&moov_bytes)?;
     let trex_defaults = cenc_decrypt::harvest_trex_defaults(&moov_bytes);
     drop(moov_bytes);
     if __profile {
@@ -1940,11 +1949,14 @@ fn stream_decrypt_to_progressive_mp4(
 
     if specs.is_empty() {
         return Err(CliError::Flux(crate::Error::UnexpectedBox {
-            expected: "a protected AVC, HEVC, AV1, VP9, AAC, or Opus track",
+            expected: "a protected AVC, HEVC, AV1, VP9, AAC, ALAC, or Opus track",
         }));
     }
 
     let key_map = build_key_map(keys)?;
+    for t in &mut crypto_tracks {
+        t.apply_external_iv_if_needed(&key_map);
+    }
 
     let track_specs: Vec<_> = specs
         .into_iter()
@@ -1983,7 +1995,7 @@ fn stream_decrypt_to_progressive_mp4(
             let codec = codec_label(&spec.codec_config);
             match crypto_tracks.iter().find(|t| t.track_id == spec.track_id) {
                 Some(t) if t.tenc.default_is_protected != 0 => {
-                    let has_key = key_map.get(&t.tenc.default_kid).is_some();
+                    let has_key = t.resolve_default_key(&key_map).is_some();
                     eprintln!(
                         "[profile][track {}] codec={} protected: scheme={:?} \
                          kid={} iv_size={} pattern={}:{} constant_iv={} key_supplied={}",
@@ -2168,8 +2180,8 @@ fn stream_decrypt_to_progressive_mp4(
             .ok_or_else(|| invalid("no crypto metadata for a selected track"))?;
         let key = if crypto_track.tenc.default_is_protected != 0 {
             Some(
-                *key_map
-                    .get(&crypto_track.tenc.default_kid)
+                *crypto_track
+                    .resolve_default_key(&key_map)
                     .ok_or(invalid("no content key for the track's default_KID"))?,
             )
         } else {
@@ -2402,6 +2414,7 @@ fn codec_label(cfg: &crate::CodecConfig) -> &'static str {
         CodecConfig::Ac4 { .. } => "ac-4",
         CodecConfig::Opus { .. } => "Opus",
         CodecConfig::Flac { .. } => "fLaC",
+        CodecConfig::Alac { .. } => "alac (ALAC)",
         CodecConfig::Dts { .. } => "DTS",
         CodecConfig::DtsX { .. } => "DTS:X",
         CodecConfig::TrueHd { .. } => "mlpa (TrueHD)",
@@ -2525,6 +2538,9 @@ fn stream_decrypt_progressive_to_progressive_mp4(
     }
 
     let key_map = build_key_map(keys)?;
+    for t in &mut crypto_tracks {
+        t.apply_external_iv_if_needed(&key_map);
+    }
 
     let track_specs: Vec<_> = specs
         .into_iter()
@@ -2563,7 +2579,7 @@ fn stream_decrypt_progressive_to_progressive_mp4(
             let codec = codec_label(&spec.codec_config);
             match crypto_tracks.iter().find(|t| t.track_id == spec.track_id) {
                 Some(t) if t.tenc.default_is_protected != 0 => {
-                    let has_key = key_map.get(&t.tenc.default_kid).is_some();
+                    let has_key = t.resolve_default_key(&key_map).is_some();
                     eprintln!(
                         "[profile][progressive][track {}] codec={} protected: scheme={:?} \
                          kid={} iv_size={} pattern={}:{} constant_iv={} key_supplied={}",
@@ -2698,7 +2714,7 @@ fn stream_decrypt_progressive_to_progressive_mp4(
                 key_planned[track_idx] = true;
                 planner.finish()?.key(&key_map, 0).copied()
             }
-            None => key_map.get(&crypto_track.tenc.default_kid).copied(),
+            None => crypto_track.resolve_default_key(&key_map).copied(),
         };
         track_keys.push(Some(
             key.ok_or(invalid("no content key for the track's default_KID"))?,
@@ -2900,15 +2916,18 @@ fn decrypt_fragment(
             expected: "moov (--fragments-info's init segment)",
         },
     ))?;
-    let crypto_tracks = cenc_decrypt::harvest_moov_crypto(moov_bytes)?;
+    let mut crypto_tracks = cenc_decrypt::harvest_moov_crypto(moov_bytes)?;
     let trex_defaults = cenc_decrypt::harvest_trex_defaults(moov_bytes);
     if crypto_tracks.is_empty() {
         return Err(CliError::Flux(crate::Error::UnexpectedBox {
-            expected: "a protected AVC, HEVC, AV1, VP9, AAC, or Opus track in \
+            expected: "a protected AVC, HEVC, AV1, VP9, AAC, ALAC, or Opus track in \
                        --fragments-info's init segment",
         }));
     }
     let key_map = build_key_map(keys)?;
+    for t in &mut crypto_tracks {
+        t.apply_external_iv_if_needed(&key_map);
+    }
 
     let track_codecs: std::collections::BTreeMap<u32, crate::CodecConfig> =
         if key_sanity_check || key_map.any_multiple_keys() {
@@ -3019,7 +3038,7 @@ fn decrypt_fragment(
             }
             let frag_key = *match plans.get(&ft.track_id) {
                 Some(plan) => plan.key(&key_map, mi),
-                None => key_map.get(&crypto_track.tenc.default_kid),
+                None => crypto_track.resolve_default_key(&key_map),
             }
             .ok_or(invalid("no content key for the track's default_KID"))?;
             if ft.layout.len() != ft.crypto.len() {

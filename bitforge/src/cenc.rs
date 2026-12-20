@@ -4,6 +4,8 @@
 pub const SCHEME_CENC: [u8; 4] = *b"cenc";
 /// Four-character code for the `cbcs` (AES-CBC, pattern) scheme.
 pub const SCHEME_CBCS: [u8; 4] = *b"cbcs";
+/// Four-character code for Apple FairPlay `cbc2` (AES-CBC, full-block audio without `tenc`).
+pub const SCHEME_CBC2: [u8; 4] = *b"cbc2";
 /// Four-character code for `cbc1`.
 pub const SCHEME_CBC1: [u8; 4] = *b"cbc1";
 /// Four-character code for `cens`.
@@ -49,7 +51,7 @@ impl CencScheme {
     pub fn from_four_cc(four_cc: &[u8; 4]) -> Option<Self> {
         match *four_cc {
             SCHEME_CENC => Some(CencScheme::Cenc),
-            SCHEME_CBCS => Some(CencScheme::Cbcs),
+            SCHEME_CBCS | SCHEME_CBC2 => Some(CencScheme::Cbcs),
             SCHEME_CBC1 => Some(CencScheme::Cbc1),
             SCHEME_CENS => Some(CencScheme::Cens),
             _ => None,

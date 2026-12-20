@@ -111,6 +111,17 @@ impl KeyMap {
     pub fn any_multiple_keys(&self) -> bool {
         self.keys.values().any(|v| v.len() > 1)
     }
+
+    /// If this map contains exactly one `(kid, key)` entry, return it (used for FairPlay `cbc2` `<IV>:<KEY>`).
+    pub fn single_entry(&self) -> Option<(&[u8; KEY_LEN], &[u8; KEY_LEN])> {
+        if self.keys.len() == 1 {
+            let (kid, vals) = self.keys.iter().next()?;
+            if vals.len() == 1 {
+                return Some((kid, &*vals[0]));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +132,49 @@ pub(crate) struct TrackCrypto {
     pub(crate) scheme: CencScheme,
     pub(crate) samples: Vec<SampleEncryptionEntry>,
     pub(crate) protected_stsd_indices: alloc::vec::Vec<u32>,
+    pub(crate) stsd_tencs: BTreeMap<u32, TrackEncryptionBox>,
     pub(crate) seig: Option<SeigData>,
+}
+
+impl TrackCrypto {
+    pub(crate) fn resolve_default_key<'a>(&self, keys: &'a KeyMap) -> Option<&'a [u8; KEY_LEN]> {
+        if let Some(k) = keys.get(&self.tenc.default_kid) {
+            return Some(k);
+        }
+        if self.tenc.default_kid == [0u8; KEY_LEN] {
+            if let Some(civ) = self.tenc.default_constant_iv.as_deref()
+                && let Ok(arr) = <[u8; KEY_LEN]>::try_from(civ)
+                && let Some(k) = keys.get(&arr)
+            {
+                return Some(k);
+            }
+            for t in self.stsd_tencs.values() {
+                if let Some(civ) = t.default_constant_iv.as_deref()
+                    && let Ok(arr) = <[u8; KEY_LEN]>::try_from(civ)
+                    && let Some(k) = keys.get(&arr)
+                {
+                    return Some(k);
+                }
+            }
+            if let Some((_iv_or_kid, k)) = keys.single_entry() {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn apply_external_iv_if_needed(&mut self, keys: &KeyMap) {
+        if self.scheme == CencScheme::Cbcs
+            && self.tenc.default_is_protected != 0
+            && self.tenc.default_kid == [0u8; KEY_LEN]
+            && self.tenc.default_per_sample_iv_size == 0
+            && self.tenc.default_constant_iv.is_none()
+            && let Some((iv, _k)) = keys.single_entry()
+            && *iv != [0u8; KEY_LEN]
+        {
+            self.tenc.default_constant_iv = Some(iv.to_vec());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -251,11 +304,22 @@ impl Decrypt for CencDecryptor {
             if crypto.tenc.default_is_protected == 0 {
                 continue;
             }
-            let default_key = keys
-                .get(&crypto.tenc.default_kid)
+            let mut eff_tenc = crypto.tenc.clone();
+            if crypto.scheme == CencScheme::Cbcs
+                && eff_tenc.default_kid == [0u8; KEY_LEN]
+                && eff_tenc.default_per_sample_iv_size == 0
+                && eff_tenc.default_constant_iv.is_none()
+                && let Some((iv, _k)) = keys.single_entry()
+                && *iv != [0u8; KEY_LEN]
+            {
+                eff_tenc.default_constant_iv = Some(iv.to_vec());
+            }
+            let default_key = crypto
+                .resolve_default_key(keys)
                 .ok_or(Error::InvalidInput(
                     "no content key for the track's default_KID",
                 ))?;
+            let zero_default_kid = eff_tenc.default_kid == [0u8; KEY_LEN];
             if track.samples.len() != crypto.samples.len() {
                 return Err(Error::InvalidInput(
                     "sample count mismatch between media and senc",
@@ -263,15 +327,21 @@ impl Decrypt for CencDecryptor {
             }
             for (sample, entry) in track.samples.iter_mut().zip(crypto.samples.iter()) {
                 let key = if let Some(kid) = entry.explicit_kid {
-                    keys.get(&kid).ok_or(Error::InvalidInput(
-                        "no content key for this sample's seig key_id",
-                    ))?
+                    keys.get(&kid)
+                        .or(if zero_default_kid {
+                            Some(default_key)
+                        } else {
+                            None
+                        })
+                        .ok_or(Error::InvalidInput(
+                            "no content key for this sample's seig key_id",
+                        ))?
                 } else {
                     default_key
                 };
                 CencDecryptor::decrypt_sample(
                     crypto.scheme,
-                    &crypto.tenc,
+                    &eff_tenc,
                     entry,
                     key,
                     &mut sample.data,
@@ -469,21 +539,35 @@ fn harvest_track(file: &[u8], trak: &[u8], fragmented: bool) -> Result<Option<Tr
         return unprotected_av_track_crypto(trak, stsd);
     };
     let protected_stsd_indices = protected_stsd_index_list(stsd);
+    let stsd_tencs = harvest_stsd_tencs(stsd);
     let sinf_parsed = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)?;
-    let scheme = sinf_parsed
+    let raw_scheme_fourcc = sinf_parsed
         .scheme_type
         .as_ref()
-        .and_then(|s| CencScheme::from_four_cc(&s.scheme_type))
+        .map(|s| s.scheme_type);
+    let scheme = raw_scheme_fourcc
+        .as_ref()
+        .and_then(CencScheme::from_four_cc)
         .ok_or(Error::InvalidInput(
             "sinf missing or unknown schm scheme_type",
         ))?;
-    let tenc = sinf_parsed
-        .scheme_info
-        .as_ref()
-        .and_then(|si| si.tenc.clone())
-        .ok_or(Error::UnexpectedBox {
-            expected: "tenc inside schi",
-        })?;
+    let tenc = match sinf_parsed.scheme_info.as_ref().and_then(|si| si.tenc.clone()) {
+        Some(t) => t,
+        None if raw_scheme_fourcc == Some(bitforge::cenc::SCHEME_CBC2) => TrackEncryptionBox {
+            version: 1,
+            default_crypt_byte_block: 0,
+            default_skip_byte_block: 0,
+            default_is_protected: 1,
+            default_per_sample_iv_size: 0,
+            default_kid: [0u8; KEY_LEN],
+            default_constant_iv: None,
+        },
+        None => {
+            return Err(Error::UnexpectedBox {
+                expected: "tenc inside schi",
+            });
+        }
+    };
     let original_format = sinf_parsed.original_format.data_format;
 
     let tkhd = find_box(trak, b"tkhd").ok_or(Error::UnexpectedBox { expected: "tkhd" })?;
@@ -539,6 +623,7 @@ fn harvest_track(file: &[u8], trak: &[u8], fragmented: bool) -> Result<Option<Tr
         scheme,
         samples,
         protected_stsd_indices,
+        stsd_tencs,
         seig: parse_seig_from_stbl(stbl),
     }))
 }
@@ -564,6 +649,7 @@ fn unprotected_av_track_crypto(trak: &[u8], stsd: &[u8]) -> Result<Option<TrackC
         scheme: CencScheme::Cenc,
         samples: Vec::new(),
         protected_stsd_indices: alloc::vec::Vec::new(),
+        stsd_tencs: BTreeMap::new(),
         seig: None,
     }))
 }
@@ -990,6 +1076,7 @@ fn harvest_fragment_senc(
                 })
                 .unwrap_or(1);
             let is_clear_lead = !crypto.protected_stsd_indices.contains(&sdi);
+            let frag_tenc = crypto.stsd_tencs.get(&sdi).unwrap_or(&crypto.tenc).clone();
 
             let synthesize_placeholders =
                 |traf: &[u8], is_encrypted: bool| -> Result<Vec<SampleEncryptionEntry>> {
@@ -1004,7 +1091,7 @@ fn harvest_fragment_senc(
                     .collect())
                 };
 
-            let base_entries = {
+            let mut base_entries = {
                 let senc_found = find_box(traf, b"senc")
                     .map(|b| (b, BOX_HEADER_MIN_SIZE))
                     .or_else(|| {
@@ -1015,14 +1102,14 @@ fn harvest_fragment_senc(
                     Some((senc, header_len)) => Some(parse_senc_box(
                         senc,
                         header_len,
-                        crypto.tenc.default_per_sample_iv_size,
+                        frag_tenc.default_per_sample_iv_size,
                     )?),
                     None => None,
                 };
                 match parsed_senc {
                     Some(senc_parsed) => {
                         if senc_parsed.entries.is_empty()
-                            && crypto.tenc.default_per_sample_iv_size == 0
+                            && frag_tenc.default_per_sample_iv_size == 0
                         {
                             synthesize_placeholders(traf, true)?
                         } else {
@@ -1041,7 +1128,7 @@ fn harvest_fragment_senc(
                         match resolve_aux_from_saiz_saio(
                             resolve_file,
                             traf,
-                            crypto.tenc.default_per_sample_iv_size,
+                            frag_tenc.default_per_sample_iv_size,
                             resolve_base,
                         ) {
                             Some(entries) => entries,
@@ -1098,6 +1185,33 @@ fn harvest_fragment_senc(
             if is_clear_lead {
                 crypto.samples.extend(synthesize_placeholders(traf, false)?);
             } else {
+                if let Some(civ) = frag_tenc.default_constant_iv.as_deref() {
+                    let civ_kid = if frag_tenc.default_kid == [0u8; KEY_LEN] {
+                        <[u8; KEY_LEN]>::try_from(civ).ok()
+                    } else if frag_tenc.default_kid != crypto.tenc.default_kid {
+                        Some(frag_tenc.default_kid)
+                    } else {
+                        None
+                    };
+                    for entry in &mut base_entries {
+                        if entry.is_encrypted {
+                            if entry.initialization_vector.is_empty() {
+                                entry.initialization_vector = civ.to_vec();
+                            }
+                            if entry.explicit_kid.is_none() && civ_kid.is_some() {
+                                entry.explicit_kid = civ_kid;
+                            }
+                        }
+                    }
+                } else if frag_tenc.default_kid != [0u8; KEY_LEN]
+                    && frag_tenc.default_kid != crypto.tenc.default_kid
+                {
+                    for entry in &mut base_entries {
+                        if entry.is_encrypted && entry.explicit_kid.is_none() {
+                            entry.explicit_kid = Some(frag_tenc.default_kid);
+                        }
+                    }
+                }
                 crypto.samples.extend(base_entries);
             }
         }
@@ -1196,6 +1310,40 @@ fn protected_stsd_index_list(stsd: &[u8]) -> alloc::vec::Vec<u32> {
         .filter(|(_, entry)| matches!(&entry[4..8], b"encv" | b"enca" | b"encs" | b"enct"))
         .map(|(i, _)| (i + 1) as u32)
         .collect()
+}
+
+fn harvest_stsd_tencs(stsd: &[u8]) -> BTreeMap<u32, TrackEncryptionBox> {
+    let mut out = BTreeMap::new();
+    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
+    if body_start > stsd.len() {
+        return out;
+    }
+    for (i, entry) in iter_boxes(&stsd[body_start..]).enumerate() {
+        let ty = &entry[4..8];
+        if !matches!(ty, b"encv" | b"enca" | b"encs" | b"enct") {
+            continue;
+        }
+        let child_start = match ty {
+            b"encv" => BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR,
+            b"enca" => BOX_HEADER_MIN_SIZE + 28,
+            b"encs" | b"enct" => BOX_HEADER_MIN_SIZE + 8,
+            _ => 0,
+        };
+        let sinf = if child_start <= entry.len() {
+            iter_boxes(&entry[child_start..])
+                .find(|b| &b[4..8] == b"sinf")
+                .or_else(|| scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8))
+        } else {
+            scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8)
+        };
+        if let Some(sinf) = sinf
+            && let Ok(parsed) = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)
+            && let Some(tenc) = parsed.scheme_info.and_then(|si| si.tenc)
+        {
+            out.insert((i + 1) as u32, tenc);
+        }
+    }
+    out
 }
 
 fn find_protected_entry<'a>(stsd: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
@@ -1398,6 +1546,19 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: flac.channelcount,
                 sample_rate: flac.samplerate >> 16,
                 sample_size: flac.samplesize,
+            }
+        }
+        b"alac" => {
+            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
+                expected: "enca entry for alac original_format",
+            })?;
+            let alac = parse_audio_entry_params(entry)?;
+            let magic_cookie = crate::media::config_box_body(&alac.3, b"alac")?.to_vec();
+            CodecConfig::Alac {
+                magic_cookie,
+                channel_count: alac.0,
+                sample_rate: alac.1,
+                sample_size: alac.2,
             }
         }
         b"ac-3" => {
@@ -2079,6 +2240,7 @@ pub(crate) fn harvest_fragment(
             scheme: t.scheme,
             samples: Vec::new(),
             protected_stsd_indices: t.protected_stsd_indices.clone(),
+            stsd_tencs: t.stsd_tencs.clone(),
             seig: t.seig.clone(),
         })
         .collect();
@@ -2616,6 +2778,7 @@ mod fragment_default_chain_tests {
             scheme: CencScheme::Cenc,
             samples: Vec::new(),
             protected_stsd_indices: protected_indices.to_vec(),
+            stsd_tencs: BTreeMap::new(),
             seig: None,
         }
     }

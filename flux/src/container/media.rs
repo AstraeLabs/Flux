@@ -421,6 +421,15 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 sample_size: flac.samplesize,
             })
         }
+        SampleEntryVariant::Alac(alac) => {
+            let magic_cookie = config_box_body(&alac.config_boxes, b"alac")?.to_vec();
+            Ok(CodecConfig::Alac {
+                magic_cookie,
+                channel_count: alac.channelcount,
+                sample_rate: alac.samplerate >> 16,
+                sample_size: alac.samplesize,
+            })
+        }
         SampleEntryVariant::Mlpa(mlpa) => {
             let config = crate::codec::mlp::MlpSpecificBox::parse(config_box_body(
                 &mlpa.config_boxes,

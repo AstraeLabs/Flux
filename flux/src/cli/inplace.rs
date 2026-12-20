@@ -813,7 +813,7 @@ pub(super) fn decrypt_fmp4(
     set.read_at(0, &mut head)?;
     let moov_bytes = &head[moov.offset as usize..(moov.offset + moov.size) as usize];
 
-    let crypto_tracks = cenc_decrypt::harvest_moov_crypto(moov_bytes)?;
+    let mut crypto_tracks = cenc_decrypt::harvest_moov_crypto(moov_bytes)?;
     let trex = cenc_decrypt::harvest_trex_defaults(moov_bytes);
     let codecs: BTreeMap<u32, crate::CodecConfig> =
         cenc_decrypt::harvest_moov_track_specs(moov_bytes)?
@@ -828,17 +828,19 @@ pub(super) fn decrypt_fmp4(
         return Err(invalid("no protected track found (already decrypted?)"));
     }
     let key_map = build_key_map(keys)?;
+    for t in &mut crypto_tracks {
+        t.apply_external_iv_if_needed(&key_map);
+    }
     let mut track_keys: BTreeMap<u32, [u8; 16]> = BTreeMap::new();
     for t in &crypto_tracks {
         if t.tenc.default_is_protected == 0 {
             continue;
         }
-        let key =
-            key_map
-                .get(&t.tenc.default_kid)
-                .ok_or(CliError::Flux(crate::Error::InvalidInput(
-                    "no content key for the track's default_KID",
-                )))?;
+        let key = t
+            .resolve_default_key(&key_map)
+            .ok_or(CliError::Flux(crate::Error::InvalidInput(
+                "no content key for the track's default_KID",
+            )))?;
         track_keys.insert(t.track_id, *key);
     }
     let target_ids: Vec<u32> = crypto_tracks.iter().map(|t| t.track_id).collect();

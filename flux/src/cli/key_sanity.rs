@@ -772,6 +772,7 @@ pub(crate) fn wanted_samples(cfg: &crate::CodecConfig) -> usize {
         crate::CodecConfig::Aac { .. } => 16,
         crate::CodecConfig::Opus { .. }
         | crate::CodecConfig::Flac { .. }
+        | crate::CodecConfig::Alac { .. }
         | crate::CodecConfig::Dts { .. }
         | crate::CodecConfig::DtsX { .. }
         | crate::CodecConfig::TrueHd { .. }
