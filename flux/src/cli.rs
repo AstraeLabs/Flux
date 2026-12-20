@@ -2415,6 +2415,7 @@ fn codec_label(cfg: &crate::CodecConfig) -> &'static str {
         CodecConfig::Opus { .. } => "Opus",
         CodecConfig::Flac { .. } => "fLaC",
         CodecConfig::Alac { .. } => "alac (ALAC)",
+        CodecConfig::Apac { .. } => "apac (APAC)",
         CodecConfig::Dts { .. } => "DTS",
         CodecConfig::DtsX { .. } => "DTS:X",
         CodecConfig::TrueHd { .. } => "mlpa (TrueHD)",

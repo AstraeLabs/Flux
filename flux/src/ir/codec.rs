@@ -109,6 +109,12 @@ pub enum CodecConfig {
         sample_rate: u32,
         sample_size: u16,
     },
+    Apac {
+        config_boxes: Vec<crate::init_segment::OpaqueBox>,
+        channel_count: u16,
+        sample_rate: u32,
+        sample_size: u16,
+    },
     Ac4 {
         config: Ac4SpecificBox,
         channel_count: u16,
@@ -179,6 +185,7 @@ impl CodecConfig {
                 | CodecConfig::Opus { .. }
                 | CodecConfig::Flac { .. }
                 | CodecConfig::Alac { .. }
+                | CodecConfig::Apac { .. }
                 | CodecConfig::Ac4 { .. }
                 | CodecConfig::MpegH { .. }
                 | CodecConfig::Dts { .. }
@@ -208,6 +215,7 @@ impl CodecConfig {
             | CodecConfig::Opus { sample_rate, .. }
             | CodecConfig::Flac { sample_rate, .. }
             | CodecConfig::Alac { sample_rate, .. }
+            | CodecConfig::Apac { sample_rate, .. }
             | CodecConfig::Ac4 { sample_rate, .. }
             | CodecConfig::MpegH { sample_rate, .. }
             | CodecConfig::Dts { sample_rate, .. }

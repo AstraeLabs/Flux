@@ -67,6 +67,7 @@ pub(crate) fn rfc6381_codec_string(cfg: &CodecConfig) -> String {
         CodecConfig::Opus { .. } => String::from("opus"),
         CodecConfig::Flac { .. } => String::from("fLaC"),
         CodecConfig::Alac { .. } => String::from("alac"),
+        CodecConfig::Apac { .. } => String::from("apac"),
         CodecConfig::Dts { codec_fourcc, .. } => String::from_utf8_lossy(codec_fourcc).into_owned(),
         CodecConfig::DtsX { codec_fourcc, .. } => {
             String::from_utf8_lossy(codec_fourcc).into_owned()

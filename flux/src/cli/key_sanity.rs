@@ -131,6 +131,48 @@ fn run_ffmpeg_on_stdin(
     }
 }
 
+/// ALAC frame header sanity check (Apple open-source `ALACDecoder::Decode` spec):
+/// Every ALAC audio frame opens with a 3-bit element tag (`0` = SCE mono, `1` = CPE stereo,
+/// `0..=3` for multichannel), a 4-bit `element_instance_tag` (0 for mono/stereo), and 12
+/// reserved zero bits (`unused` header bits MUST be 0). Random wrong-key ciphertext fails
+/// with probability `1 - 2^-19` per frame.
+fn check_alac_header(channel_count: u16, samples: &[&[u8]]) -> Result<Option<()>, String> {
+    let mut checked = false;
+    for (i, s) in samples.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
+        checked = true;
+        if s.len() < 3 {
+            return Err(format!("ALAC sample {i}: too short ({} bytes)", s.len()));
+        }
+        let tag = s[0] >> 5;
+        let valid_tag = match channel_count {
+            1 => tag == 0,
+            2 => tag == 1,
+            _ => tag <= 3,
+        };
+        if !valid_tag {
+            return Err(format!(
+                "ALAC sample {i}: unexpected element tag {tag} for {channel_count}ch"
+            ));
+        }
+        let inst = (s[0] >> 1) & 0x0f;
+        if channel_count <= 2 && inst != 0 {
+            return Err(format!(
+                "ALAC sample {i}: non-zero element_instance_tag {inst} for {channel_count}ch"
+            ));
+        }
+        let unused = (((s[0] & 1) as u16) << 11) | ((s[1] as u16) << 3) | ((s[2] >> 5) as u16);
+        if unused != 0 {
+            return Err(format!(
+                "ALAC sample {i}: non-zero reserved header bits (0x{unused:03x})"
+            ));
+        }
+    }
+    Ok(checked.then_some(()))
+}
+
 /// Every (E-)AC-3 sample is one or more syncframes, so it starts with 0x0B77.
 fn check_ac3_syncword(samples: &[&[u8]]) -> Result<Option<()>, String> {
     let mut checked = false;
@@ -773,6 +815,7 @@ pub(crate) fn wanted_samples(cfg: &crate::CodecConfig) -> usize {
         crate::CodecConfig::Opus { .. }
         | crate::CodecConfig::Flac { .. }
         | crate::CodecConfig::Alac { .. }
+        | crate::CodecConfig::Apac { .. }
         | crate::CodecConfig::Dts { .. }
         | crate::CodecConfig::DtsX { .. }
         | crate::CodecConfig::TrueHd { .. }
@@ -847,6 +890,9 @@ pub(crate) fn check_samples_sourced(
             return native(check_opus_toc(samples, durations, last_is_frag_end));
         }
         crate::CodecConfig::Flac { .. } => return native(check_flac_crc(samples)),
+        crate::CodecConfig::Alac { channel_count, .. } => {
+            return native(check_alac_header(*channel_count, samples));
+        }
         crate::CodecConfig::Dts { .. } | crate::CodecConfig::DtsX { .. } => {
             return native(check_dts_sync(samples));
         }
@@ -957,6 +1003,19 @@ mod tests {
         assert_eq!(check_ac3_syncword(&[&good, &good]), Ok(Some(())));
         assert!(check_ac3_syncword(&[&good, &bad]).is_err());
         assert_eq!(check_ac3_syncword(&[]), Ok(None));
+    }
+
+    #[test]
+    fn alac_header_accepts_valid_stereo_mono_and_rejects_noise() {
+        let stereo_ok = [0x20u8, 0x00, 0x04, 0x00];
+        let mono_ok = [0x00u8, 0x00, 0x10, 0x00];
+        let noise = [0xdeu8, 0xad, 0xbe, 0xef];
+        assert_eq!(check_alac_header(2, &[&stereo_ok, &stereo_ok]), Ok(Some(())));
+        assert_eq!(check_alac_header(1, &[&mono_ok]), Ok(Some(())));
+        assert!(check_alac_header(2, &[&mono_ok]).is_err());
+        assert!(check_alac_header(2, &[&stereo_ok, &noise]).is_err());
+        assert!(check_alac_header(2, &[&[0x20u8, 0x01, 0x00]]).is_err());
+        assert_eq!(check_alac_header(2, &[]), Ok(None));
     }
 
     #[test]

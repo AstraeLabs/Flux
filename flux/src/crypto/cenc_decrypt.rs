@@ -1554,11 +1554,34 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             })?;
             let alac = parse_audio_entry_params(entry)?;
             let magic_cookie = crate::media::config_box_body(&alac.3, b"alac")?.to_vec();
+            let (channel_count, sample_rate, sample_size) = crate::media::alac_params_from_cookie(
+                &magic_cookie,
+                alac.0,
+                alac.1,
+                alac.2,
+            );
             CodecConfig::Alac {
                 magic_cookie,
-                channel_count: alac.0,
-                sample_rate: alac.1,
-                sample_size: alac.2,
+                channel_count,
+                sample_rate,
+                sample_size,
+            }
+        }
+        b"apac" => {
+            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
+                expected: "enca entry for apac original_format",
+            })?;
+            let apac = parse_audio_entry_params(entry)?;
+            let config_boxes = apac
+                .3
+                .into_iter()
+                .filter(|b| &b.box_type != b"sinf")
+                .collect();
+            CodecConfig::Apac {
+                config_boxes,
+                channel_count: apac.0,
+                sample_rate: apac.1,
+                sample_size: apac.2,
             }
         }
         b"ac-3" => {

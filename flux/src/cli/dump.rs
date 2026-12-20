@@ -421,6 +421,12 @@ pub(super) fn dump_streams(in_path: &Path, tracks_filter: &[u32], json: bool) ->
                 sample_size,
                 ..
             }
+            | CodecConfig::Apac {
+                channel_count,
+                sample_rate,
+                sample_size,
+                ..
+            }
             | CodecConfig::Ac4 {
                 channel_count,
                 sample_rate,

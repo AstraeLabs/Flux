@@ -500,9 +500,15 @@ fn fairplay_alac_multi_stsd_cbcs_progressive_and_fragments_info() {
         0xef,
     ];
 
-    let plain_pre: Vec<u8> = (0u8..70).map(|i| i.wrapping_mul(3).wrapping_add(11)).collect();
-    let plain_main_1: Vec<u8> = (0u8..85).map(|i| i.wrapping_mul(5).wrapping_add(2)).collect();
-    let plain_main_2: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(9).wrapping_add(7)).collect();
+    let mut plain_pre: Vec<u8> = (0u8..70).map(|i| i.wrapping_mul(3).wrapping_add(11)).collect();
+    let mut plain_main_1: Vec<u8> = (0u8..85).map(|i| i.wrapping_mul(5).wrapping_add(2)).collect();
+    let mut plain_main_2: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(9).wrapping_add(7)).collect();
+    // Valid stereo ALAC frame headers (tag=ID_CPE(1), instance=0, 12 reserved zero bits -> 0x20 0x00 0x00)
+    for frame in [&mut plain_pre, &mut plain_main_1, &mut plain_main_2] {
+        frame[0] = 0x20;
+        frame[1] = 0x00;
+        frame[2] = 0x00;
+    }
 
     let enc_pre = encrypt_cbcs_audio(&plain_pre, &pre_key, &pre_iv);
     let enc_main_1 = encrypt_cbcs_audio(&plain_main_1, &main_key, &main_iv);
@@ -511,8 +517,10 @@ fn fairplay_alac_multi_stsd_cbcs_progressive_and_fragments_info() {
     let alac_box = build_alac_cookie_24bit_96khz();
     let sinf_1 = build_sinf(b"alac", b"cbcs", Some(&pre_iv));
     let sinf_2 = build_sinf(b"alac", b"cbcs", Some(&main_iv));
-    let enca_1 = build_enca_entry(2, 24, 96000, &alac_box, &sinf_1);
-    let enca_2 = build_enca_entry(2, 24, 96000, &alac_box, &sinf_2);
+    // Intentionally put AudioSampleEntry.samplesize=16 (as Apple MP4 packagers often do) to verify
+    // the true 24-bit depth and 96 kHz sample rate are recovered from the alac magic cookie.
+    let enca_1 = build_enca_entry(2, 16, 96000, &alac_box, &sinf_1);
+    let enca_2 = build_enca_entry(2, 16, 96000, &alac_box, &sinf_2);
 
     let init_bytes = build_init_segment(96000, &[enca_1, enca_2]);
     let frag_1 = build_fragment(1, 0, 1, 4096, &[enc_pre]);
@@ -553,6 +561,23 @@ fn fairplay_alac_multi_stsd_cbcs_progressive_and_fragments_info() {
             );
         }
         other => panic!("expected clear Alac sample entry, got {other:?}"),
+    }
+
+    // Verify Fmp4Demux reports the true 24-bit / 96 kHz Hi-Res metadata from the alac magic cookie.
+    let demuxed = <flux::Fmp4Demux as bitforge::Unpackage>::unpackage(&mut flux::Fmp4Demux::new(), &out_bytes)
+        .expect("demuxing decrypted Hi-Res ALAC must succeed");
+    match &demuxed.tracks[0].spec.config {
+        flux::CodecConfig::Alac {
+            channel_count,
+            sample_rate,
+            sample_size,
+            ..
+        } => {
+            assert_eq!(*channel_count, 2);
+            assert_eq!(*sample_rate, 96000, "Hi-Res 96 kHz must come from alac magic cookie");
+            assert_eq!(*sample_size, 24, "24-bit depth must come from alac magic cookie");
+        }
+        other => panic!("expected CodecConfig::Alac, got {other:?}"),
     }
 
     let mdat_payload = find_box_payload(&out_bytes, b"mdat").expect("output must contain mdat");
@@ -596,6 +621,190 @@ fn fairplay_alac_multi_stsd_cbcs_progressive_and_fragments_info() {
     for p in [
         full_in, full_out, init_path, frag1_path, frag2_path, frag1_out, frag2_out,
     ] {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[test]
+fn fairplay_eac3_atmos_multi_stsd_cbcs_progressive_and_fragments_info() {
+    let pre_key: [u8; 16] = [
+        0x32, 0xb8, 0xad, 0xe1, 0x76, 0x9e, 0x26, 0xb1, 0xff, 0xb8, 0x98, 0x63, 0x52, 0x79, 0x3f,
+        0xc6,
+    ];
+    let pre_iv: [u8; 16] = [
+        0x01, 0xfd, 0x9a, 0x7b, 0x55, 0xfb, 0x70, 0x21, 0xec, 0x2a, 0x74, 0x21, 0xe3, 0x8a, 0x21,
+        0xf7,
+    ];
+    let main_key: [u8; 16] = [
+        0x51, 0x62, 0x73, 0x84, 0x95, 0xa6, 0xb7, 0xc8, 0xd9, 0xea, 0xfb, 0x0c, 0x1d, 0x2e, 0x3f,
+        0x40,
+    ];
+    let main_iv: [u8; 16] = [
+        0x19, 0x28, 0x37, 0x46, 0x55, 0x64, 0x73, 0x82, 0x91, 0xa0, 0xaf, 0xbe, 0xcd, 0xdc, 0xeb,
+        0xfa,
+    ];
+
+    // E-AC-3 Atmos frames start with the 0x0B77 syncword.
+    let mut plain_pre: Vec<u8> = (0u8..80).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+    let mut plain_main: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(11).wrapping_add(3)).collect();
+    plain_pre[0] = 0x0b;
+    plain_pre[1] = 0x77;
+    plain_main[0] = 0x0b;
+    plain_main[1] = 0x77;
+
+    let enc_pre = encrypt_cbcs_audio(&plain_pre, &pre_key, &pre_iv);
+    let enc_main = encrypt_cbcs_audio(&plain_main, &main_key, &main_iv);
+
+    // Minimal valid dec3 box (768 kbps, 48 kHz, 5.1 + JOC Atmos flag)
+    let dec3_box = mp4_box(b"dec3", &[0x0c, 0x00, 0x20, 0x0f, 0x00, 0x01, 0x10]);
+    let sinf_1 = build_sinf(b"ec-3", b"cbcs", Some(&pre_iv));
+    let sinf_2 = build_sinf(b"ec-3", b"cbcs", Some(&main_iv));
+    let enca_1 = build_enca_entry(6, 16, 48000, &dec3_box, &sinf_1);
+    let enca_2 = build_enca_entry(6, 16, 48000, &dec3_box, &sinf_2);
+
+    let init_bytes = build_init_segment(48000, &[enca_1, enca_2]);
+    let frag_1 = build_fragment(1, 0, 1, 1536, &[enc_pre]);
+    let frag_2 = build_fragment(2, 1536, 2, 1536, &[enc_main]);
+
+    let keys = vec![
+        format!("{}:{}", hex_16(&pre_iv), hex_16(&pre_key)),
+        format!("{}:{}", hex_16(&main_iv), hex_16(&main_key)),
+    ];
+
+    let mut full = init_bytes.clone();
+    full.extend_from_slice(&frag_1);
+    full.extend_from_slice(&frag_2);
+
+    let full_in = unique_temp_path("eac3-atmos-in.mp4");
+    let full_out = unique_temp_path("eac3-atmos-out.mp4");
+    std::fs::write(&full_in, &full).unwrap();
+
+    cli::run(base_args(full_in.clone(), full_out.clone(), keys.clone()))
+        .expect("FairPlay E-AC-3 Atmos multi-stsd progressive decrypt must succeed");
+
+    let out_bytes = std::fs::read(&full_out).unwrap();
+    let moov_raw = find_box(&out_bytes, b"moov").expect("output must contain moov");
+    let moov = <MovieBox as bitforge::Parse>::parse(moov_raw).expect("output moov must parse");
+    match first_stsd_entry(&moov) {
+        SampleEntryVariant::Ec3(ec3) => {
+            assert_eq!(ec3.channelcount, 6);
+            assert_eq!(ec3.samplerate >> 16, 48000);
+        }
+        other => panic!("expected clear Ec3 sample entry, got {other:?}"),
+    }
+
+    let mut expected = plain_pre.clone();
+    expected.extend_from_slice(&plain_main);
+    assert_eq!(find_box_payload(&out_bytes, b"mdat").unwrap(), expected.as_slice());
+
+    let init_path = unique_temp_path("eac3-init.mp4");
+    let frag2_path = unique_temp_path("eac3-frag2.m4s");
+    let frag2_out = unique_temp_path("eac3-frag2-out.m4s");
+    std::fs::write(&init_path, &init_bytes).unwrap();
+    std::fs::write(&frag2_path, &frag_2).unwrap();
+
+    cli::run(Args {
+        fragments_info: Some(init_path.clone()),
+        ..base_args(frag2_path.clone(), frag2_out.clone(), keys)
+    })
+    .expect("E-AC-3 Atmos --fragments-info decrypt must succeed");
+    assert_eq!(
+        find_box_payload(&std::fs::read(&frag2_out).unwrap(), b"mdat").unwrap(),
+        plain_main.as_slice()
+    );
+
+    for p in [full_in, full_out, init_path, frag2_path, frag2_out] {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[test]
+fn fairplay_apac_spatial_audio_multi_stsd_cbcs_progressive_and_fragments_info() {
+    let pre_key: [u8; 16] = [
+        0x32, 0xb8, 0xad, 0xe1, 0x76, 0x9e, 0x26, 0xb1, 0xff, 0xb8, 0x98, 0x63, 0x52, 0x79, 0x3f,
+        0xc6,
+    ];
+    let pre_iv: [u8; 16] = [
+        0x01, 0xfd, 0x9a, 0x7b, 0x55, 0xfb, 0x70, 0x21, 0xec, 0x2a, 0x74, 0x21, 0xe3, 0x8a, 0x21,
+        0xf7,
+    ];
+    let main_key: [u8; 16] = [
+        0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88,
+    ];
+    let main_iv: [u8; 16] = [
+        0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18, 0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f,
+        0x90,
+    ];
+
+    let plain_pre: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(13).wrapping_add(5)).collect();
+    let plain_main: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(17).wrapping_add(9)).collect();
+
+    let enc_pre = encrypt_cbcs_audio(&plain_pre, &pre_key, &pre_iv);
+    let enc_main = encrypt_cbcs_audio(&plain_main, &main_key, &main_iv);
+
+    // Apple Positional Audio Codec (APAC) opaque config box (`apmd`) preserved across unwrap
+    let apmd_box = mp4_box(b"apmd", &[0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04]);
+    let sinf_1 = build_sinf(b"apac", b"cbcs", Some(&pre_iv));
+    let sinf_2 = build_sinf(b"apac", b"cbcs", Some(&main_iv));
+    let enca_1 = build_enca_entry(2, 16, 48000, &apmd_box, &sinf_1);
+    let enca_2 = build_enca_entry(2, 16, 48000, &apmd_box, &sinf_2);
+
+    let init_bytes = build_init_segment(48000, &[enca_1, enca_2]);
+    let frag_1 = build_fragment(1, 0, 1, 1024, &[enc_pre]);
+    let frag_2 = build_fragment(2, 1024, 2, 1024, &[enc_main]);
+
+    let keys = vec![
+        format!("{}:{}", hex_16(&pre_iv), hex_16(&pre_key)),
+        format!("{}:{}", hex_16(&main_iv), hex_16(&main_key)),
+    ];
+
+    let mut full = init_bytes.clone();
+    full.extend_from_slice(&frag_1);
+    full.extend_from_slice(&frag_2);
+
+    let full_in = unique_temp_path("apac-in.mp4");
+    let full_out = unique_temp_path("apac-out.mp4");
+    std::fs::write(&full_in, &full).unwrap();
+
+    cli::run(base_args(full_in.clone(), full_out.clone(), keys.clone()))
+        .expect("FairPlay APAC multi-stsd progressive decrypt must succeed");
+
+    let out_bytes = std::fs::read(&full_out).unwrap();
+    let moov_raw = find_box(&out_bytes, b"moov").expect("output must contain moov");
+    let moov = <MovieBox as bitforge::Parse>::parse(moov_raw).expect("output moov must parse");
+    match first_stsd_entry(&moov) {
+        SampleEntryVariant::Apac(apac) => {
+            assert_eq!(apac.channelcount, 2);
+            assert_eq!(apac.samplerate >> 16, 48000);
+            assert_eq!(apac.config_boxes.len(), 1);
+            assert_eq!(&apac.config_boxes[0].box_type, b"apmd");
+            assert_eq!(apac.config_boxes[0].data, vec![0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04]);
+        }
+        other => panic!("expected clear Apac sample entry, got {other:?}"),
+    }
+
+    let mut expected = plain_pre.clone();
+    expected.extend_from_slice(&plain_main);
+    assert_eq!(find_box_payload(&out_bytes, b"mdat").unwrap(), expected.as_slice());
+
+    let init_path = unique_temp_path("apac-init.mp4");
+    let frag2_path = unique_temp_path("apac-frag2.m4s");
+    let frag2_out = unique_temp_path("apac-frag2-out.m4s");
+    std::fs::write(&init_path, &init_bytes).unwrap();
+    std::fs::write(&frag2_path, &frag_2).unwrap();
+
+    cli::run(Args {
+        fragments_info: Some(init_path.clone()),
+        ..base_args(frag2_path.clone(), frag2_out.clone(), keys)
+    })
+    .expect("APAC --fragments-info decrypt must succeed");
+    assert_eq!(
+        find_box_payload(&std::fs::read(&frag2_out).unwrap(), b"mdat").unwrap(),
+        plain_main.as_slice()
+    );
+
+    for p in [full_in, full_out, init_path, frag2_path, frag2_out] {
         let _ = std::fs::remove_file(&p);
     }
 }

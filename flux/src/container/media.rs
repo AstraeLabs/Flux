@@ -423,13 +423,25 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
         }
         SampleEntryVariant::Alac(alac) => {
             let magic_cookie = config_box_body(&alac.config_boxes, b"alac")?.to_vec();
+            let (channel_count, sample_rate, sample_size) = alac_params_from_cookie(
+                &magic_cookie,
+                alac.channelcount,
+                alac.samplerate >> 16,
+                alac.samplesize,
+            );
             Ok(CodecConfig::Alac {
                 magic_cookie,
-                channel_count: alac.channelcount,
-                sample_rate: alac.samplerate >> 16,
-                sample_size: alac.samplesize,
+                channel_count,
+                sample_rate,
+                sample_size,
             })
         }
+        SampleEntryVariant::Apac(apac) => Ok(CodecConfig::Apac {
+            config_boxes: apac.config_boxes.clone(),
+            channel_count: apac.channelcount,
+            sample_rate: apac.samplerate >> 16,
+            sample_size: apac.samplesize,
+        }),
         SampleEntryVariant::Mlpa(mlpa) => {
             let config = crate::codec::mlp::MlpSpecificBox::parse(config_box_body(
                 &mlpa.config_boxes,
@@ -530,4 +542,32 @@ pub(crate) fn config_box_body<'b>(boxes: &'b [OpaqueBox], fourcc: &[u8; 4]) -> R
         .ok_or(Error::UnexpectedBox {
             expected: "config box in audio sample entry",
         })
+}
+
+/// Read `(channel_count, sample_rate, bit_depth)` from an ISO BMFF `alac` box payload
+/// (4-byte FullBox version/flags + 24-byte `ALACSpecificConfig`), falling back to the
+/// `AudioSampleEntry` fields (whose 16.16 fixed-point `samplerate` wraps above 65535 Hz
+/// for 88.2 / 96 / 176.4 / 192 kHz Hi-Res ALAC).
+pub(crate) fn alac_params_from_cookie(
+    magic_cookie: &[u8],
+    fallback_channels: u16,
+    fallback_rate: u32,
+    fallback_bits: u16,
+) -> (u16, u32, u16) {
+    if magic_cookie.len() < 28 {
+        return (fallback_channels, fallback_rate, fallback_bits);
+    }
+    let bits = u16::from(magic_cookie[9]);
+    let ch = u16::from(magic_cookie[13]);
+    let sr = u32::from_be_bytes([
+        magic_cookie[24],
+        magic_cookie[25],
+        magic_cookie[26],
+        magic_cookie[27],
+    ]);
+    (
+        if ch != 0 { ch } else { fallback_channels },
+        if sr != 0 { sr } else { fallback_rate },
+        if bits != 0 { bits } else { fallback_bits },
+    )
 }

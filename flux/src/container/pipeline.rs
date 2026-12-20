@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::flac::DFLA_FOURCC;
 use crate::init_segment::{
     Ac3SampleEntry, Ac4SampleEntry, ChunkOffsetBox, DataEntryUrlBox, DataInformationBox,
-    AlacSampleEntry, DataReferenceBox, DtsSampleEntry, Ec3SampleEntry, FlacSampleEntry, HandlerBox, MediaBox,
+    AlacSampleEntry, ApacSampleEntry, DataReferenceBox, DtsSampleEntry, Ec3SampleEntry, FlacSampleEntry, HandlerBox, MediaBox,
     MediaHeaderBox, MediaInformationBox, MhaSampleEntry, MovieBox, MovieExtendsBox, MovieHeaderBox,
     Mp4aSampleEntry, OpaqueBox, OpusSampleEntry, SampleDescriptionBox,
     SampleEntryVariant, SampleSizeBox, SampleTableBox, SampleToChunkBox, SoundMediaHeaderBox,
@@ -496,6 +496,34 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
                 config_boxes: vec![alac_opaque],
+            }));
+            (
+                entry,
+                None,
+                Some(SoundMediaHeaderBox {
+                    version: 0,
+                    flags: 0,
+                    balance: 0,
+                }),
+                None,
+                *b"soun",
+                b"SoundHandler\0".to_vec(),
+                0,
+                0,
+            )
+        }
+        CodecConfig::Apac {
+            config_boxes,
+            channel_count,
+            sample_rate,
+            sample_size,
+        } => {
+            let entry = SampleEntryVariant::Apac(Box::new(ApacSampleEntry {
+                data_reference_index: 1,
+                channelcount: *channel_count,
+                samplesize: *sample_size,
+                samplerate: (*sample_rate) << 16,
+                config_boxes: config_boxes.clone(),
             }));
             (
                 entry,

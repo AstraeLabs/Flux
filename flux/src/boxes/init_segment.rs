@@ -1524,6 +1524,48 @@ impl<'a> Parse<'a> for AlacSampleEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ApacSampleEntry {
+    pub data_reference_index: u16,
+    pub channelcount: u16,
+    pub samplesize: u16,
+    pub samplerate: u32,
+    pub config_boxes: Vec<OpaqueBox>,
+}
+
+impl Serialize for ApacSampleEntry {
+    type Error = Error;
+    fn serialized_len(&self) -> usize {
+        audio_sample_entry_serialized_len(&self.config_boxes)
+    }
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        serialize_audio_sample_entry(
+            buf,
+            b"apac",
+            self.data_reference_index,
+            self.channelcount,
+            self.samplesize,
+            self.samplerate,
+            &self.config_boxes,
+        )
+    }
+}
+
+impl<'a> Parse<'a> for ApacSampleEntry {
+    type Error = Error;
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let (dri, chan, samp_sz, sr, config_boxes) = parse_audio_sample_entry(bytes, "apac")?;
+        Ok(Self {
+            data_reference_index: dri,
+            channelcount: chan,
+            samplesize: samp_sz,
+            samplerate: sr,
+            config_boxes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Ac4SampleEntry {
     pub data_reference_index: u16,
     pub channelcount: u16,
@@ -1934,6 +1976,7 @@ pub enum SampleEntryVariant {
     Opus(Box<OpusSampleEntry>),
     Flac(Box<FlacSampleEntry>),
     Alac(Box<AlacSampleEntry>),
+    Apac(Box<ApacSampleEntry>),
     Mlpa(Box<MlpaSampleEntry>),
     Mha(Box<MhaSampleEntry>),
     Dts(Box<DtsSampleEntry>),
@@ -2024,6 +2067,7 @@ impl<'a> Parse<'a> for SampleDescriptionBox {
                 b"Opus" => SampleEntryVariant::Opus(Box::new(OpusSampleEntry::parse(box_bytes)?)),
                 b"fLaC" => SampleEntryVariant::Flac(Box::new(FlacSampleEntry::parse(box_bytes)?)),
                 b"alac" => SampleEntryVariant::Alac(Box::new(AlacSampleEntry::parse(box_bytes)?)),
+                b"apac" => SampleEntryVariant::Apac(Box::new(ApacSampleEntry::parse(box_bytes)?)),
                 b"mlpa" => SampleEntryVariant::Mlpa(Box::new(MlpaSampleEntry::parse(box_bytes)?)),
                 b"mha1" | b"mha2" | b"mhm1" | b"mhm2" => {
                     SampleEntryVariant::Mha(Box::new(MhaSampleEntry::parse(box_bytes)?))
@@ -2071,6 +2115,7 @@ impl Serialize for SampleDescriptionBox {
                 SampleEntryVariant::Opus(o) => o.serialized_len(),
                 SampleEntryVariant::Flac(f) => f.serialized_len(),
                 SampleEntryVariant::Alac(a) => a.serialized_len(),
+                SampleEntryVariant::Apac(a) => a.serialized_len(),
                 SampleEntryVariant::Mlpa(m) => m.serialized_len(),
                 SampleEntryVariant::Mha(m) => m.serialized_len(),
                 SampleEntryVariant::Dts(d) => d.serialized_len(),
@@ -2118,6 +2163,7 @@ impl Serialize for SampleDescriptionBox {
                 SampleEntryVariant::Opus(o) => o.serialize_into(&mut buf[c..])?,
                 SampleEntryVariant::Flac(f) => f.serialize_into(&mut buf[c..])?,
                 SampleEntryVariant::Alac(a) => a.serialize_into(&mut buf[c..])?,
+                SampleEntryVariant::Apac(a) => a.serialize_into(&mut buf[c..])?,
                 SampleEntryVariant::Mlpa(m) => m.serialize_into(&mut buf[c..])?,
                 SampleEntryVariant::Mha(m) => m.serialize_into(&mut buf[c..])?,
                 SampleEntryVariant::Dts(d) => d.serialize_into(&mut buf[c..])?,
@@ -3105,6 +3151,7 @@ fn sample_entry_media_kind(entry: &SampleEntryVariant) -> SampleEntryMediaKind {
         | SampleEntryVariant::Opus(_)
         | SampleEntryVariant::Flac(_)
         | SampleEntryVariant::Alac(_)
+        | SampleEntryVariant::Apac(_)
         | SampleEntryVariant::Mlpa(_)
         | SampleEntryVariant::Mha(_)
         | SampleEntryVariant::Dts(_)
@@ -3135,6 +3182,7 @@ fn sample_entry_bytes(entry: &SampleEntryVariant) -> Result<Vec<u8>> {
         SampleEntryVariant::Opus(o) => o.serialized_len(),
         SampleEntryVariant::Flac(f) => f.serialized_len(),
         SampleEntryVariant::Alac(a) => a.serialized_len(),
+        SampleEntryVariant::Apac(a) => a.serialized_len(),
         SampleEntryVariant::Mlpa(m) => m.serialized_len(),
         SampleEntryVariant::Mha(m) => m.serialized_len(),
         SampleEntryVariant::Dts(d) => d.serialized_len(),
@@ -3159,6 +3207,7 @@ fn sample_entry_bytes(entry: &SampleEntryVariant) -> Result<Vec<u8>> {
         SampleEntryVariant::Opus(o) => o.serialize_into(&mut buf)?,
         SampleEntryVariant::Flac(f) => f.serialize_into(&mut buf)?,
         SampleEntryVariant::Alac(a) => a.serialize_into(&mut buf)?,
+        SampleEntryVariant::Apac(a) => a.serialize_into(&mut buf)?,
         SampleEntryVariant::Mlpa(m) => m.serialize_into(&mut buf)?,
         SampleEntryVariant::Mha(m) => m.serialize_into(&mut buf)?,
         SampleEntryVariant::Dts(d) => d.serialize_into(&mut buf)?,
