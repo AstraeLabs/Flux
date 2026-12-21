@@ -80,8 +80,9 @@ pub fn h264_nal_is_encrypted(nal: &[u8]) -> bool {
     nal_type == NAL_TYPE_NON_IDR_SLICE || nal_type == NAL_TYPE_IDR_SLICE
 }
 
-fn h264_unescape(escaped: &[u8]) -> Vec<u8> {
+fn h264_unescape_with_removed(escaped: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let mut out = Vec::with_capacity(escaped.len());
+    let mut removed = Vec::new();
     let mut i = 0;
     while i < escaped.len() {
         if i + 3 < escaped.len()
@@ -92,13 +93,14 @@ fn h264_unescape(escaped: &[u8]) -> Vec<u8> {
         {
             out.push(0x00);
             out.push(0x00);
+            removed.push(i + 2);
             i += 3;
         } else {
             out.push(escaped[i]);
             i += 1;
         }
     }
-    out
+    (out, removed)
 }
 
 fn h264_escape(unescaped: &[u8]) -> Vec<u8> {
@@ -119,46 +121,74 @@ fn h264_escape(unescaped: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Apply Apple HLS SAMPLE-AES 1-in-10 CBC pattern to an H.264 slice NAL.
+///
+/// Per Apple's *MPEG-2 Stream Encryption Format for HTTP Live Streaming*:
+/// - The CBC IV is initialized once per NAL unit and chains continuously across
+///   all encrypted 16-byte blocks within that NAL (`offset = 32, 192, 352, ...`).
+/// - A trailing block of `<= 16` bytes at the end of the NAL is left in the
+///   clear (only blocks with `offset + 16 < nal.len()` are encrypted).
 fn h264_transform_pattern(
     key: &[u8; KEY_LEN],
     iv: &[u8; BLOCK_LEN],
     nal: &mut [u8],
     encrypt: bool,
 ) {
-    let mut offset = H264_CLEAR_PREFIX_LEN;
-    while offset < nal.len() {
-        let remaining = nal.len() - offset;
-        if remaining >= BLOCK_LEN {
-            let block = &mut nal[offset..offset + BLOCK_LEN];
-            if encrypt {
-                cbc_encrypt_blocks_in_place(key, iv, block);
-            } else {
-                cbc_decrypt_blocks_in_place(key, iv, block);
-            }
-            offset += BLOCK_LEN;
-        } else {
-            break;
+    if encrypt {
+        let mut enc = Aes128CbcEnc::new(key.into(), iv.into());
+        let mut offset = H264_CLEAR_PREFIX_LEN;
+        while offset + BLOCK_LEN < nal.len() {
+            let block = GenericArray::from_mut_slice(&mut nal[offset..offset + BLOCK_LEN]);
+            enc.encrypt_block_mut(block);
+            offset += BLOCK_LEN + H264_SKIP_LEN;
         }
-        offset += H264_SKIP_LEN.min(nal.len().saturating_sub(offset));
+    } else {
+        let mut dec = Aes128CbcDec::new(key.into(), iv.into());
+        let mut offset = H264_CLEAR_PREFIX_LEN;
+        while offset + BLOCK_LEN < nal.len() {
+            let block = GenericArray::from_mut_slice(&mut nal[offset..offset + BLOCK_LEN]);
+            dec.decrypt_block_mut(block);
+            offset += BLOCK_LEN + H264_SKIP_LEN;
+        }
     }
 }
 
+/// Encrypt an already-escaped H.264 Annex-B NAL unit per Apple HLS SAMPLE-AES.
+///
+/// Apple's specification encrypts the Annex-B NAL as-is (preserving any H.264
+/// emulation-prevention bytes already present in the clear NAL) and then
+/// applies one additional layer of `00 00 03` start-code emulation prevention
+/// on top of the encrypted NAL.
 pub fn h264_encrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -> Vec<u8> {
-    let mut raw = h264_unescape(nal);
-    if !h264_nal_is_encrypted(&raw) {
+    if !h264_nal_is_encrypted(nal) {
         return nal.to_vec();
     }
+    let mut raw = nal.to_vec();
     h264_transform_pattern(key, iv, &mut raw, true);
     h264_escape(&raw)
 }
 
-pub fn h264_decrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -> Vec<u8> {
-    let mut raw = h264_unescape(nal);
+/// Decrypt an HLS SAMPLE-AES H.264 Annex-B NAL unit, returning both the
+/// decrypted NAL bytes and the sorted byte offsets within `nal` of every
+/// removed SAMPLE-AES emulation-prevention (`0x03`) byte.
+pub(crate) fn h264_decrypt_nal_with_removed(
+    key: &[u8; KEY_LEN],
+    iv: &[u8; BLOCK_LEN],
+    nal: &[u8],
+) -> (Vec<u8>, Vec<usize>) {
+    if !h264_nal_is_encrypted(nal) {
+        return (nal.to_vec(), Vec::new());
+    }
+    let (mut raw, removed) = h264_unescape_with_removed(nal);
     if !h264_nal_is_encrypted(&raw) {
-        return nal.to_vec();
+        return (nal.to_vec(), Vec::new());
     }
     h264_transform_pattern(key, iv, &mut raw, false);
-    h264_escape(&raw)
+    (raw, removed)
+}
+
+pub fn h264_decrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -> Vec<u8> {
+    h264_decrypt_nal_with_removed(key, iv, nal).0
 }
 
 fn audio_transform(
@@ -322,5 +352,78 @@ impl ExtXKey {
 impl core::fmt::Display for ExtXKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.to_tag())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const TEST_KEY: [u8; 16] = [0x3C; 16];
+    const TEST_IV: [u8; 16] = [
+        0xD5, 0xFB, 0xD6, 0xB8, 0x2E, 0xD9, 0x3E, 0x4E, 0xF9, 0x8A, 0xE4, 0x09, 0x31, 0xEE, 0x33,
+        0xB7,
+    ];
+
+    #[test]
+    fn h264_cbc_chains_across_blocks_within_nal() {
+        // Two identical plaintext blocks at offsets 32..48 and 192..208.
+        // With proper CBC chaining their ciphertexts must differ; resetting the
+        // IV on each block would produce identical ciphertexts.
+        let mut nal = vec![0xAAu8; 300];
+        nal[0] = 0x65; // IDR slice (type 5)
+        nal[32..48].fill(0x11);
+        nal[192..208].fill(0x11);
+
+        let mut enc_raw = nal.clone();
+        h264_transform_pattern(&TEST_KEY, &TEST_IV, &mut enc_raw, true);
+        assert_ne!(
+            &enc_raw[32..48],
+            &enc_raw[192..208],
+            "second encrypted block must chain from first block's ciphertext, not reset IV"
+        );
+
+        let enc = h264_encrypt_nal(&TEST_KEY, &TEST_IV, &nal);
+        let dec = h264_decrypt_nal(&TEST_KEY, &TEST_IV, &enc);
+        assert_eq!(dec, nal);
+    }
+
+    #[test]
+    fn h264_leaves_exact_trailing_16_byte_block_unencrypted() {
+        // Offset 32 + 4*160 = 672, total len = 688 => trailing 16 bytes at 672..688
+        // must remain in the clear (offset + 16 < len is false).
+        let mut nal = vec![0x55u8; 688];
+        nal[0] = 0x41; // non-IDR slice (type 1)
+        nal[672..688].copy_from_slice(&[
+            0x0B, 0x0F, 0xB2, 0x1B, 0x82, 0x11, 0x69, 0xFA, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0x80,
+        ]);
+
+        let mut enc_raw = nal.clone();
+        h264_transform_pattern(&TEST_KEY, &TEST_IV, &mut enc_raw, true);
+        assert_eq!(&enc_raw[672..688], &nal[672..688]);
+        assert_ne!(&enc_raw[32..48], &nal[32..48]);
+
+        let enc = h264_encrypt_nal(&TEST_KEY, &TEST_IV, &nal);
+        let dec = h264_decrypt_nal(&TEST_KEY, &TEST_IV, &enc);
+        assert_eq!(dec, nal);
+    }
+
+    #[test]
+    fn h264_double_emulation_prevention_roundtrip_preserves_original_epb() {
+        // Clear H.264 NAL already containing an emulation-prevention sequence
+        // 00 00 03 00 in an unencrypted gap (offset 80..84).
+        let mut nal = vec![0x44u8; 250];
+        nal[0] = 0x65;
+        nal[80..84].copy_from_slice(&[0x00, 0x00, 0x03, 0x00]);
+
+        let enc = h264_encrypt_nal(&TEST_KEY, &TEST_IV, &nal);
+        // Encrypted NAL must contain the double-escaped 00 00 03 03 00 sequence.
+        assert!(enc.windows(5).any(|w| w == [0x00, 0x00, 0x03, 0x03, 0x00]));
+
+        let (dec, removed) = h264_decrypt_nal_with_removed(&TEST_KEY, &TEST_IV, &enc);
+        assert_eq!(dec, nal);
+        assert_eq!(dec.len() + removed.len(), enc.len());
     }
 }

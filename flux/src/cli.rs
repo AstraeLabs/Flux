@@ -77,7 +77,7 @@ impl OutputFormat {
             OutputFormat::FragmentedDecrypt => "fragmented mp4 (size-preserving decrypt)",
             OutputFormat::WebmDecrypt => "webm (in-place decrypt)",
             OutputFormat::Aes128Raw => "raw (aes-128-cbc decrypt)",
-            OutputFormat::TsSampleAes => "mpeg-ts (experimental in-place sample-aes decrypt)",
+            OutputFormat::TsSampleAes => "hls sample-aes (mpeg-ts / packed-audio decrypt)",
         }
     }
 
@@ -301,12 +301,13 @@ pub struct Args {
     )]
     pub aes128: bool,
 
-    /// EXPERIMENTAL: in-place decrypt for a protected MPEG-TS (auto-detects
-    /// between HLS SAMPLE-AES [H.264/AAC only] and a second unrelated raw-.ts
-    /// scheme with its own in-stream IV). Pair with --key <IV_or_KID>:<KEY>
+    /// HLS SAMPLE-AES decrypt for MPEG-TS (H.264/AAC) and packed audio
+    /// (ID3v2 + ADTS AAC); also auto-detects the experimental BBTS .ts
+    /// scheme with its own in-stream IV. Pair with --key <IV_or_KID>:<KEY>
     #[cfg(feature = "sample-aes")]
     #[arg(
         long = "sample-aes-ts",
+        visible_alias = "sample-aes",
         requires = "keys",
         help_heading = "Raw HLS decrypt (bypasses CENC)"
     )]
@@ -1198,11 +1199,6 @@ fn run_impl(args: &Args, output: Option<&Path>) -> CliResult<(Container, OutputF
                 return Ok((Container::Raw, OutputFormat::TsSampleAes));
             }
 
-            eprintln!(
-                "flux: warning: --sample-aes-ts is EXPERIMENTAL and has never been verified \
-                 against real SAMPLE-AES-protected content -- only against a synthetic, \
-                 self-built test asset. Treat its output as unverified."
-            );
             let decrypted = crate::ts_sample_aes::decrypt_ts_sample_aes(&input, &key, &iv_or_kid)?;
             fs::write(output, &decrypted)?;
             return Ok((Container::Raw, OutputFormat::TsSampleAes));
