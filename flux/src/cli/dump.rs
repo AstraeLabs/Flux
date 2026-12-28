@@ -353,6 +353,7 @@ pub(super) fn dump_streams(in_path: &Path, tracks_filter: &[u32], json: bool) ->
                 width,
                 height,
                 config,
+                ..
             } => {
                 s.width = Some(*width);
                 s.height = Some(*height);

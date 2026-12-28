@@ -1363,6 +1363,28 @@ fn track_edit_list(trak: &[u8]) -> Option<crate::timing::EditListBox> {
     crate::init_segment::EditBox::parse(edts).ok()?.elst
 }
 
+fn collect_encv_extra_boxes(
+    entry: &[u8],
+    primary_fourcc: &[u8; 4],
+) -> Vec<crate::init_segment::OpaqueBox> {
+    let child_start = BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR;
+    if child_start > entry.len() {
+        return Vec::new();
+    }
+    iter_boxes(&entry[child_start..])
+        .filter_map(|b| {
+            let bt: [u8; 4] = b[4..8].try_into().ok()?;
+            if &bt == primary_fourcc || &bt == b"sinf" {
+                return None;
+            }
+            Some(crate::init_segment::OpaqueBox::new(
+                bt,
+                b[BOX_HEADER_MIN_SIZE..].to_vec(),
+            ))
+        })
+        .collect()
+}
+
 fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<ProtectedTrackSpec>> {
     use crate::AVCConfigurationBox;
     use crate::HEVCConfigurationBox;
@@ -1394,12 +1416,15 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     .dimensions()
                     .unwrap_or((entry_width, entry_height))
             };
+            let extra_boxes = find_protected_entry(stsd, b"encv")
+                .map(|e| collect_encv_extra_boxes(e, b"avcC"))
+                .unwrap_or_default();
             CodecConfig::Avc {
                 config: AVCConfigurationBox::new(avc_config),
                 width,
                 height,
                 codec_fourcc: original_format,
-                extra_boxes: Vec::new(),
+                extra_boxes,
             }
         }
         b"hvc1" | b"hev1" | b"hvc2" | b"hev2" | b"dvhe" | b"dvh1" => {
@@ -1411,12 +1436,15 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     .dimensions()
                     .unwrap_or((entry_width, entry_height))
             };
+            let extra_boxes = find_protected_entry(stsd, b"encv")
+                .map(|e| collect_encv_extra_boxes(e, b"hvcC"))
+                .unwrap_or_default();
             CodecConfig::Hevc {
                 config: HEVCConfigurationBox::new(hevc_config),
                 width,
                 height,
                 codec_fourcc: original_format,
-                extra_boxes: Vec::new(),
+                extra_boxes,
             }
         }
         b"av01" | b"dav1" => {
@@ -1435,6 +1463,7 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 config: av1.config,
                 width,
                 height,
+                extra_boxes: collect_encv_extra_boxes(entry, b"av1C"),
             }
         }
         b"vp09" => {
@@ -1446,6 +1475,7 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 config: vp9.config,
                 width: vp9.visual.width,
                 height: vp9.visual.height,
+                extra_boxes: collect_encv_extra_boxes(entry, b"vpcC"),
             }
         }
         b"vp08" => {
@@ -1473,6 +1503,7 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 config: vvc.config,
                 width,
                 height,
+                extra_boxes: collect_encv_extra_boxes(entry, b"vvcC"),
             }
         }
         b"mp4v" => {
@@ -3309,5 +3340,33 @@ mod hardening_tests {
             .and_then(|b| b.get(BOX_HEADER_MIN_SIZE..))
             .filter(|b| b.get(4..8) == Some(b"seig".as_slice()));
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn collect_encv_extra_boxes_preserves_dv_and_hdr_boxes_and_drops_sinf() {
+        let mut entry = vec![0u8; 8 + VISUAL_SAMPLE_ENTRY_HDR];
+        entry[4..8].copy_from_slice(b"encv");
+        let hvcc = full_box(b"hvcC", &[1, 2, 3, 4]);
+        let sinf = full_box(b"sinf", &[5, 6, 7, 8]);
+        let dvcc = full_box(b"dvcC", &[0x01, 0x00, 0x0a, 0x16]);
+        let colr = full_box(b"colr", b"nclx\x00\x09\x00\x10\x00\x09\x00");
+        let mdcv = full_box(b"mdcv", &[0xAA; 24]);
+        let clli = full_box(b"clli", &[0x03, 0xE8, 0x01, 0x90]);
+        let pasp = full_box(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]);
+        for b in [&hvcc, &sinf, &dvcc, &colr, &mdcv, &clli, &pasp] {
+            entry.extend_from_slice(b);
+        }
+        let total = entry.len() as u32;
+        entry[0..4].copy_from_slice(&total.to_be_bytes());
+
+        let extra = collect_encv_extra_boxes(&entry, b"hvcC");
+        let types: Vec<[u8; 4]> = extra.iter().map(|b| b.box_type).collect();
+        assert_eq!(
+            types,
+            vec![*b"dvcC", *b"colr", *b"mdcv", *b"clli", *b"pasp"]
+        );
+        assert_eq!(extra[0].data, vec![0x01, 0x00, 0x0a, 0x16]);
+        assert_eq!(extra[1].data, b"nclx\x00\x09\x00\x10\x00\x09\x00");
+        assert_eq!(extra[2].data, vec![0xAA; 24]);
     }
 }

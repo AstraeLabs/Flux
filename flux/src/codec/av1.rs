@@ -240,6 +240,7 @@ impl Av1ConfigurationBox {
 pub struct Av1SampleEntry {
     pub visual: VisualSampleEntryFields,
     pub config: Av1ConfigurationBox,
+    pub extra_boxes: Vec<crate::boxes::sample_entries::OpaqueBox>,
 }
 
 impl Av1SampleEntry {
@@ -254,14 +255,26 @@ impl Av1SampleEntry {
             },
         )?;
         let config = Av1ConfigurationBox::parse(&av1c[BOX_HDR..])?;
-        Ok(Self { visual, config })
+        let extra_boxes = crate::sample_entries::collect_extra_visual_boxes(region, &AV1C_FOURCC);
+        Ok(Self {
+            visual,
+            config,
+            extra_boxes,
+        })
     }
 }
 
 impl Serialize for Av1SampleEntry {
     type Error = Error;
     fn serialized_len(&self) -> usize {
-        BOX_HDR + VisualSampleEntryFields::serialized_len() + BOX_HDR + self.config.serialized_len()
+        let mut n = BOX_HDR
+            + VisualSampleEntryFields::serialized_len()
+            + BOX_HDR
+            + self.config.serialized_len();
+        for eb in &self.extra_boxes {
+            n += eb.serialized_len();
+        }
+        n
     }
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         let need = self.serialized_len();
@@ -283,6 +296,9 @@ impl Serialize for Av1SampleEntry {
         buf[c..c + 4].copy_from_slice(&AV1C_FOURCC);
         c += 4;
         c += self.config.serialize_into(&mut buf[c..])?;
+        for eb in &self.extra_boxes {
+            c += eb.serialize_into(&mut buf[c..])?;
+        }
         Ok(c)
     }
 }

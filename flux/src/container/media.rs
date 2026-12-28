@@ -327,6 +327,11 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 config: vvc.config.clone(),
                 width,
                 height,
+                extra_boxes: vvc
+                    .extra_boxes
+                    .iter()
+                    .map(|b| crate::init_segment::OpaqueBox::new(b.box_type, b.data.clone()))
+                    .collect(),
             })
         }
         SampleEntryVariant::Av01(av1) => {
@@ -341,12 +346,22 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 config: av1.config.clone(),
                 width,
                 height,
+                extra_boxes: av1
+                    .extra_boxes
+                    .iter()
+                    .map(|b| crate::init_segment::OpaqueBox::new(b.box_type, b.data.clone()))
+                    .collect(),
             })
         }
         SampleEntryVariant::Vp09(vp9) => Ok(CodecConfig::Vp9 {
             config: vp9.config.clone(),
             width: vp9.visual.width,
             height: vp9.visual.height,
+            extra_boxes: vp9
+                .extra_boxes
+                .iter()
+                .map(|b| crate::init_segment::OpaqueBox::new(b.box_type, b.data.clone()))
+                .collect(),
         }),
         SampleEntryVariant::Vp08(vp8) => Ok(CodecConfig::Vp8 {
             config: vp8.config.clone(),

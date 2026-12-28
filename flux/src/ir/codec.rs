@@ -56,6 +56,7 @@ pub enum CodecConfig {
         config: VvcConfigurationBox,
         width: u16,
         height: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Aac {
         esds: EsdsBox,
@@ -85,11 +86,13 @@ pub enum CodecConfig {
         config: Av1ConfigurationBox,
         width: u16,
         height: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Vp9 {
         config: Vp9ConfigurationBox,
         width: u16,
         height: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Opus {
         config: OpusSpecificBox,

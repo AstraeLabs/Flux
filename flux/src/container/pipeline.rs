@@ -207,6 +207,7 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             config,
             width,
             height,
+            extra_boxes,
         } => {
             let visual = VisualSampleEntryFields {
                 data_reference_index: 1,
@@ -218,7 +219,13 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
                 codec_type: *b"vvc1",
                 visual,
                 config: config.clone(),
-                extra_boxes: vec![],
+                extra_boxes: extra_boxes
+                    .iter()
+                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                        box_type: b.box_type,
+                        data: b.data.clone(),
+                    })
+                    .collect(),
             }));
             (
                 entry,
@@ -367,6 +374,7 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             config,
             width,
             height,
+            extra_boxes,
         } => {
             let visual = VisualSampleEntryFields {
                 data_reference_index: 1,
@@ -377,6 +385,13 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             let entry = SampleEntryVariant::Av01(Box::new(Av1SampleEntry {
                 visual,
                 config: config.clone(),
+                extra_boxes: extra_boxes
+                    .iter()
+                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                        box_type: b.box_type,
+                        data: b.data.clone(),
+                    })
+                    .collect(),
             }));
             (
                 entry,
@@ -398,6 +413,7 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             config,
             width,
             height,
+            extra_boxes,
         } => {
             let visual = VisualSampleEntryFields {
                 data_reference_index: 1,
@@ -408,6 +424,13 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             let entry = SampleEntryVariant::Vp09(Box::new(Vp9SampleEntry {
                 visual,
                 config: config.clone(),
+                extra_boxes: extra_boxes
+                    .iter()
+                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                        box_type: b.box_type,
+                        data: b.data.clone(),
+                    })
+                    .collect(),
             }));
             (
                 entry,

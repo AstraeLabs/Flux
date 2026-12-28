@@ -135,10 +135,10 @@ pub struct OpaqueBox {
 }
 
 impl OpaqueBox {
-    fn serialized_len(&self) -> usize {
+    pub(crate) fn serialized_len(&self) -> usize {
         8 + self.data.len()
     }
-    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+    pub(crate) fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         let need = self.serialized_len();
         if buf.len() < need {
             return Err(Error::OutputBufferTooSmall {
@@ -184,6 +184,39 @@ pub struct AVCSampleEntry {
     pub config: AVCConfigurationBox,
 
     pub extra_boxes: Vec<OpaqueBox>,
+}
+
+pub(crate) fn collect_extra_visual_boxes(
+    config_region: &[u8],
+    primary_fourcc: &[u8; 4],
+) -> Vec<OpaqueBox> {
+    let mut extra_boxes = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= config_region.len() {
+        let sz = u32::from_be_bytes([
+            config_region[off],
+            config_region[off + 1],
+            config_region[off + 2],
+            config_region[off + 3],
+        ]) as usize;
+        if sz < 8 || off + sz > config_region.len() {
+            break;
+        }
+        let bt = [
+            config_region[off + 4],
+            config_region[off + 5],
+            config_region[off + 6],
+            config_region[off + 7],
+        ];
+        if &bt != primary_fourcc && &bt != b"sinf" {
+            extra_boxes.push(OpaqueBox {
+                box_type: bt,
+                data: config_region[off + 8..off + sz].to_vec(),
+            });
+        }
+        off += sz;
+    }
+    extra_boxes
 }
 
 impl AVCSampleEntry {
@@ -234,34 +267,7 @@ impl AVCSampleEntry {
                 });
             };
 
-            let avcc_start = avcc.as_ptr() as usize - config_region.as_ptr() as usize;
-            let avcc_end = avcc_start + avcc.len();
-            let mut extra_boxes = Vec::new();
-            let mut eb_off = avcc_end;
-            while eb_off + 8 <= config_region.len() {
-                let eb_sz = u32::from_be_bytes([
-                    config_region[eb_off],
-                    config_region[eb_off + 1],
-                    config_region[eb_off + 2],
-                    config_region[eb_off + 3],
-                ]) as usize;
-                if eb_sz < 8 {
-                    break;
-                }
-                let bt = [
-                    config_region[eb_off + 4],
-                    config_region[eb_off + 5],
-                    config_region[eb_off + 6],
-                    config_region[eb_off + 7],
-                ];
-                let d = config_region[eb_off + 8..eb_off + eb_sz.min(config_region.len() - eb_off)]
-                    .to_vec();
-                extra_boxes.push(OpaqueBox {
-                    box_type: bt,
-                    data: d,
-                });
-                eb_off += eb_sz;
-            }
+            let extra_boxes = collect_extra_visual_boxes(config_region, b"avcC");
             Ok(Self {
                 codec_type,
                 visual,
@@ -477,11 +483,12 @@ impl HEVCSampleEntry {
                     what: "hvcC body",
                 });
             };
+            let extra_boxes = collect_extra_visual_boxes(config_region, b"hvcC");
             Ok(Self {
                 codec_type,
                 visual,
                 config,
-                extra_boxes: Vec::new(),
+                extra_boxes,
             })
         } else {
             Err(Error::BufferTooShort {
@@ -583,11 +590,12 @@ impl VVCSampleEntry {
                     what: "vvcC body",
                 });
             };
+            let extra_boxes = collect_extra_visual_boxes(config_region, b"vvcC");
             Ok(Self {
                 codec_type,
                 visual,
                 config,
-                extra_boxes: Vec::new(),
+                extra_boxes,
             })
         } else {
             Err(Error::BufferTooShort {

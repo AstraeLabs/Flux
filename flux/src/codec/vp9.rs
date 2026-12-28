@@ -107,6 +107,7 @@ impl Serialize for Vp9ConfigurationBox {
 pub struct Vp9SampleEntry {
     pub visual: VisualSampleEntryFields,
     pub config: Vp9ConfigurationBox,
+    pub extra_boxes: Vec<crate::boxes::sample_entries::OpaqueBox>,
 }
 
 impl Vp9SampleEntry {
@@ -121,14 +122,26 @@ impl Vp9SampleEntry {
             },
         )?;
         let config = Vp9ConfigurationBox::parse(&vpcc[BOX_HDR..])?;
-        Ok(Self { visual, config })
+        let extra_boxes = crate::sample_entries::collect_extra_visual_boxes(region, &VPCC_FOURCC);
+        Ok(Self {
+            visual,
+            config,
+            extra_boxes,
+        })
     }
 }
 
 impl Serialize for Vp9SampleEntry {
     type Error = Error;
     fn serialized_len(&self) -> usize {
-        BOX_HDR + VisualSampleEntryFields::serialized_len() + BOX_HDR + self.config.serialized_len()
+        let mut n = BOX_HDR
+            + VisualSampleEntryFields::serialized_len()
+            + BOX_HDR
+            + self.config.serialized_len();
+        for eb in &self.extra_boxes {
+            n += eb.serialized_len();
+        }
+        n
     }
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         let need = self.serialized_len();
@@ -150,6 +163,9 @@ impl Serialize for Vp9SampleEntry {
         buf[c..c + 4].copy_from_slice(&VPCC_FOURCC);
         c += 4;
         c += self.config.serialize_into(&mut buf[c..])?;
+        for eb in &self.extra_boxes {
+            c += eb.serialize_into(&mut buf[c..])?;
+        }
         Ok(c)
     }
 }
