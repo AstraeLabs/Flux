@@ -451,6 +451,11 @@ fn patch_zero_kids_from_pssh(moov: &[u8], tracks: &mut [TrackCrypto]) {
         if crypto.tenc.default_is_protected != 0 && crypto.tenc.default_kid == [0u8; 16] {
             crypto.tenc.default_kid = real_kid;
         }
+        for t in crypto.stsd_tencs.values_mut() {
+            if t.default_is_protected != 0 && t.default_kid == [0u8; 16] {
+                t.default_kid = real_kid;
+            }
+        }
     }
 }
 
