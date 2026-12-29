@@ -56,6 +56,7 @@ pub enum CodecConfig {
         config: VvcConfigurationBox,
         width: u16,
         height: u16,
+        codec_fourcc: [u8; 4],
         extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Aac {
@@ -63,29 +64,34 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Ac3 {
         config: Ac3SpecificBox,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Eac3 {
         config: Ec3SpecificBox,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Eac3Joc {
         config: Ec3SpecificBox,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Av1 {
         config: Av1ConfigurationBox,
         width: u16,
         height: u16,
+        codec_fourcc: [u8; 4],
         extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Vp9 {
@@ -99,18 +105,21 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Flac {
         config: FlacSpecificBox,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Alac {
         magic_cookie: Vec<u8>,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Apac {
         config_boxes: Vec<crate::init_segment::OpaqueBox>,
@@ -123,12 +132,14 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     MpegH {
         config: crate::mpegh::MHADecoderConfigurationRecord,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Mpeg2Video {
         esds: EsdsBox,
@@ -141,6 +152,7 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Dts {
         config: DtsSpecificBox,
@@ -148,6 +160,7 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     DtsX {
         config: DtsSpecificBox,
@@ -155,12 +168,14 @@ pub enum CodecConfig {
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     TrueHd {
         config: MlpSpecificBox,
         channel_count: u16,
         sample_rate: u32,
         sample_size: u16,
+        extra_boxes: Vec<crate::init_segment::OpaqueBox>,
     },
     Vp8 {
         config: crate::vp9::Vp9ConfigurationBox,

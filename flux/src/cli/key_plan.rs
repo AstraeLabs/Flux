@@ -132,7 +132,11 @@ impl<'a> KeyPlanner<'a> {
         ffmpeg: Option<&'a Path>,
     ) -> Option<Self> {
         let kid = crypto_track.tenc.default_kid;
-        if crypto_track.tenc.default_is_protected == 0 || !key_map.has_multiple_keys(&kid) {
+        if crypto_track.tenc.default_is_protected == 0 {
+            return None;
+        }
+        let candidates = key_map.get_all_for_track(crypto_track.track_id, &kid);
+        if candidates.len() <= 1 {
             return None;
         }
         Some(Self {
@@ -140,7 +144,7 @@ impl<'a> KeyPlanner<'a> {
             kid,
             crypto_track,
             cfg,
-            candidates: key_map.get_all(&kid).collect(),
+            candidates,
             ffmpeg,
             labels: Vec::new(),
             frags: Vec::new(),

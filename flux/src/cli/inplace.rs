@@ -477,7 +477,7 @@ fn patch_stsd(head: &mut [u8], body_start: usize, end: usize) -> usize {
         let eend = eoff + esize;
         let sinf = children(head, child_start, eend)
             .into_iter()
-            .find(|(_, _, t, _)| t == b"sinf")
+            .find(|(_, _, t, _)| t == b"sinf" || t == b"4snf")
             .or_else(|| scan_for_sinf(head, fixed + 8, eend));
         let Some((soff, ssize, _, shdr)) = sinf else {
             continue;
@@ -506,10 +506,11 @@ fn patch_stsd(head: &mut [u8], body_start: usize, end: usize) -> usize {
 fn scan_for_sinf(head: &[u8], from: usize, end: usize) -> Option<(usize, usize, [u8; 4], usize)> {
     let mut off = from;
     while off + BOX_HDR <= end && off + BOX_HDR <= head.len() {
-        if &head[off + 4..off + 8] == b"sinf" {
+        let ty = &head[off + 4..off + 8];
+        if ty == b"sinf" || ty == b"4snf" {
             let sz = u32::from_be_bytes(head[off..off + 4].try_into().ok()?) as usize;
             if sz >= BOX_HDR && off + sz <= end {
-                return Some((off, sz, *b"sinf", BOX_HDR));
+                return Some((off, sz, [ty[0], ty[1], ty[2], ty[3]], BOX_HDR));
             }
         }
         off += 1;

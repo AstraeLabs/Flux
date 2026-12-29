@@ -30,6 +30,7 @@ fn base_args(input: PathBuf, output: PathBuf, keys: Vec<&str>) -> Args {
         format: None,
         tracks: Vec::new(),
         keys: keys.into_iter().map(String::from).collect(),
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,

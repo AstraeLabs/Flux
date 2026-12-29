@@ -7,6 +7,7 @@ use bitforge::{Parse, Serialize};
 
 pub const AV1C_FOURCC: [u8; 4] = *b"av1C";
 pub const AV01_FOURCC: [u8; 4] = *b"av01";
+pub const DAV1_FOURCC: [u8; 4] = *b"dav1";
 const AV1C_FIXED_LEN: usize = 4;
 const BOX_HDR: usize = 8;
 const MARKER_BIT: u8 = 0x80;
@@ -238,6 +239,7 @@ impl Av1ConfigurationBox {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Av1SampleEntry {
+    pub codec_type: [u8; 4],
     pub visual: VisualSampleEntryFields,
     pub config: Av1ConfigurationBox,
     pub extra_boxes: Vec<crate::boxes::sample_entries::OpaqueBox>,
@@ -246,6 +248,10 @@ pub struct Av1SampleEntry {
 impl Av1SampleEntry {
     pub fn parse_entry(bytes: &[u8]) -> Result<Self> {
         let visual = VisualSampleEntryFields::parse_body(bytes, "av01")?;
+        let codec_type = match bytes.get(4..8) {
+            Some(b"dav1") => DAV1_FOURCC,
+            _ => AV01_FOURCC,
+        };
         let region = &bytes[BOX_HDR + VisualSampleEntryFields::serialized_len()..];
         let av1c = crate::sample_entries::find_config_box(region, &AV1C_FOURCC).ok_or(
             Error::BufferTooShort {
@@ -257,6 +263,7 @@ impl Av1SampleEntry {
         let config = Av1ConfigurationBox::parse(&av1c[BOX_HDR..])?;
         let extra_boxes = crate::sample_entries::collect_extra_visual_boxes(region, &AV1C_FOURCC);
         Ok(Self {
+            codec_type,
             visual,
             config,
             extra_boxes,
@@ -287,7 +294,7 @@ impl Serialize for Av1SampleEntry {
         let mut c = 0usize;
         buf[c..c + 4].copy_from_slice(&(need as u32).to_be_bytes());
         c += 4;
-        buf[c..c + 4].copy_from_slice(&AV01_FOURCC);
+        buf[c..c + 4].copy_from_slice(&self.codec_type);
         c += 4;
         c += self.visual.serialize_body_into(&mut buf[c..])?;
         let av1c_len = BOX_HDR + self.config.serialized_len();

@@ -65,6 +65,7 @@ fn clears_residual_protection_after_flux_decrypts_it() {
         format: None,
         tracks: Vec::new(),
         keys: vec!["f8c80c25690f47368132430e5c6994ce:7bc99cb1dd0623cd0b5065056a57a1dd".to_string()],
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,

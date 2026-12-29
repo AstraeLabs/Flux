@@ -154,8 +154,8 @@ fn codec_compatible_brand(config: &CodecConfig) -> Option<[u8; 4]> {
     match config {
         CodecConfig::Avc { codec_fourcc, .. } => Some(*codec_fourcc),
         CodecConfig::Hevc { codec_fourcc, .. } => Some(*codec_fourcc),
-        CodecConfig::Vvc { .. } => Some(*b"vvc1"),
-        CodecConfig::Av1 { .. } => Some(*b"av01"),
+        CodecConfig::Vvc { codec_fourcc, .. } => Some(*codec_fourcc),
+        CodecConfig::Av1 { codec_fourcc, .. } => Some(*codec_fourcc),
         CodecConfig::Vp9 { .. } => Some(*b"vp09"),
         _ => None,
     }
@@ -506,7 +506,7 @@ impl ProgressiveMux {
         tracks: &[Track],
         movie_timescale: u32,
         track_samples_meta: &[Vec<SampleMeta>],
-        track_chunks: &[Vec<(u64, u32)>],
+        track_chunks: &[Vec<(u64, u32, u32)>],
     ) -> Result<Vec<u8>> {
         if !self.faststart {
             return Err(Error::InvalidInput(
@@ -573,7 +573,7 @@ impl ProgressiveMux {
             let needs_co64 = track_chunks
                 .iter()
                 .flat_map(|c| c.iter())
-                .any(|&(rel, _)| mdat_payload_offset + rel > u32::MAX as u64);
+                .any(|&(rel, _, _)| mdat_payload_offset + rel > u32::MAX as u64);
             if needs_co64 && !use_co64 {
                 use_co64 = true;
                 continue;
@@ -620,14 +620,14 @@ impl ProgressiveMux {
         moov: &mut MovieBox,
         stsds: &[StblChild],
         track_samples_meta: &[Vec<SampleMeta>],
-        track_chunks: &[Vec<(u64, u32)>],
+        track_chunks: &[Vec<(u64, u32, u32)>],
         mdat_payload_offset: u64,
         use_co64: bool,
     ) -> Result<Vec<u8>> {
         for (i, meta) in track_samples_meta.iter().enumerate() {
-            let abs_chunks: Vec<(u64, u32)> = track_chunks[i]
+            let abs_chunks: Vec<(u64, u32, u32)> = track_chunks[i]
                 .iter()
-                .map(|&(rel, count)| (mdat_payload_offset + rel, count))
+                .map(|&(rel, count, sdi)| (mdat_payload_offset + rel, count, sdi))
                 .collect();
             let children = build_stbl_children_multi(stsds[i].clone(), meta, &abs_chunks, use_co64);
             set_track_stbl(moov, i, children)?;
@@ -643,7 +643,7 @@ impl ProgressiveMux {
 fn build_stbl_children_multi(
     stsd: StblChild,
     samples: &[SampleMeta],
-    chunks: &[(u64, u32)],
+    chunks: &[(u64, u32, u32)],
     use_co64: bool,
 ) -> Vec<StblChild> {
     let stsz = SampleSizeBox {
@@ -654,15 +654,16 @@ fn build_stbl_children_multi(
     };
 
     let mut stsc_entries: Vec<StscEntry> = Vec::new();
-    let mut last_count: Option<u32> = None;
-    for (idx, &(_, count)) in chunks.iter().enumerate() {
-        if last_count != Some(count) {
+    let mut last_run: Option<(u32, u32)> = None;
+    for (idx, &(_, count, sdi)) in chunks.iter().enumerate() {
+        let sdi = sdi.max(1);
+        if last_run != Some((count, sdi)) {
             stsc_entries.push(StscEntry {
                 first_chunk: idx as u32 + 1,
                 samples_per_chunk: count,
-                sample_description_index: SAMPLE_DESCRIPTION_INDEX,
+                sample_description_index: sdi,
             });
-            last_count = Some(count);
+            last_run = Some((count, sdi));
         }
     }
     if stsc_entries.is_empty() {
@@ -690,13 +691,13 @@ fn build_stbl_children_multi(
         children.push(StblChild::Co64(ChunkLargeOffsetBox {
             version: 0,
             flags: 0,
-            entries: chunks.iter().map(|&(off, _)| off).collect(),
+            entries: chunks.iter().map(|&(off, _, _)| off).collect(),
         }));
     } else {
         children.push(StblChild::Stco(ChunkOffsetBox {
             version: 0,
             flags: 0,
-            entries: chunks.iter().map(|&(off, _)| off as u32).collect(),
+            entries: chunks.iter().map(|&(off, _, _)| off as u32).collect(),
         }));
     }
     if let Some(stss) = build_stss(samples) {

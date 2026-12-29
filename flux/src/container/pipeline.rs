@@ -116,489 +116,275 @@ fn config_box<C: Serialize<Error = crate::error::Error>>(
     Ok(OpaqueBox::new(*fourcc, body))
 }
 
-fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
-    let audio = t.config.is_audio();
-
-    let (stsd_entry, vmhd, smhd, nmhd, handler_type, handler_name, tkhd_w, tkhd_h) = match &t.config
-    {
+fn sample_entry_from_config(config: &CodecConfig) -> Result<SampleEntryVariant> {
+    match config {
         CodecConfig::Avc {
             config,
             width,
             height,
             codec_fourcc,
             extra_boxes,
-        } => {
-            let visual = VisualSampleEntryFields {
+        } => Ok(SampleEntryVariant::Avc1(AVCSampleEntry {
+            codec_type: *codec_fourcc,
+            visual: VisualSampleEntryFields {
                 data_reference_index: 1,
                 width: *width,
                 height: *height,
                 ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Avc1(AVCSampleEntry {
-                codec_type: *codec_fourcc,
-                visual,
-                config: config.clone(),
-                extra_boxes: extra_boxes
-                    .iter()
-                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
-                        box_type: b.box_type,
-                        data: b.data.clone(),
-                    })
-                    .collect(),
-            });
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
-        }
+            },
+            config: config.clone(),
+            extra_boxes: extra_boxes
+                .iter()
+                .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                    box_type: b.box_type,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        })),
         CodecConfig::Hevc {
             config,
             width,
             height,
             codec_fourcc,
             extra_boxes,
-        } => {
-            let visual = VisualSampleEntryFields {
+        } => Ok(SampleEntryVariant::Hevc1(HEVCSampleEntry {
+            codec_type: *codec_fourcc,
+            visual: VisualSampleEntryFields {
                 data_reference_index: 1,
                 width: *width,
                 height: *height,
                 ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Hevc1(HEVCSampleEntry {
-                codec_type: *codec_fourcc,
-                visual,
-                config: config.clone(),
-                extra_boxes: extra_boxes
-                    .iter()
-                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
-                        box_type: b.box_type,
-                        data: b.data.clone(),
-                    })
-                    .collect(),
-            });
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
-        }
+            },
+            config: config.clone(),
+            extra_boxes: extra_boxes
+                .iter()
+                .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                    box_type: b.box_type,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        })),
         CodecConfig::Vvc {
             config,
             width,
             height,
+            codec_fourcc,
             extra_boxes,
-        } => {
-            let visual = VisualSampleEntryFields {
+        } => Ok(SampleEntryVariant::Vvc(Box::new(VVCSampleEntry {
+            codec_type: *codec_fourcc,
+            visual: VisualSampleEntryFields {
                 data_reference_index: 1,
                 width: *width,
                 height: *height,
                 ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Vvc(Box::new(VVCSampleEntry {
-                codec_type: *b"vvc1",
-                visual,
-                config: config.clone(),
-                extra_boxes: extra_boxes
-                    .iter()
-                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
-                        box_type: b.box_type,
-                        data: b.data.clone(),
-                    })
-                    .collect(),
-            }));
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
-        }
+            },
+            config: config.clone(),
+            extra_boxes: extra_boxes
+                .iter()
+                .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                    box_type: b.box_type,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        }))),
         CodecConfig::Aac {
             esds,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
             let mut esds_full = vec![0u8; esds.serialized_len()];
             let n = esds.serialize_into(&mut esds_full)?;
-            let esds_opaque = OpaqueBox::new(*b"esds", esds_full[8..n].to_vec());
-            let entry = SampleEntryVariant::Mp4a(Box::new(Mp4aSampleEntry {
+            let mut config_boxes = vec![OpaqueBox::new(*b"esds", esds_full[8..n].to_vec())];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Mp4a(Box::new(Mp4aSampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: sample_rate << 16,
-                config_boxes: vec![esds_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Ac3 {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
             let mut dac3_full = vec![0u8; config.serialized_len() + 8];
             dac3_full[4..8].copy_from_slice(b"dac3");
             let n = config.serialize_into(&mut dac3_full[8..])?;
-            let dac3_opaque = OpaqueBox::new(*b"dac3", dac3_full[8..8 + n].to_vec());
-            let entry = SampleEntryVariant::Ac3(Box::new(Ac3SampleEntry {
+            let mut config_boxes = vec![OpaqueBox::new(*b"dac3", dac3_full[8..8 + n].to_vec())];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Ac3(Box::new(Ac3SampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dac3_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Eac3 {
             config,
             channel_count,
             sample_rate,
             sample_size,
-        } => {
-            let mut dec3_full = vec![0u8; config.serialized_len() + 8];
-            dec3_full[4..8].copy_from_slice(b"dec3");
-            let n = config.serialize_into(&mut dec3_full[8..])?;
-            let dec3_opaque = OpaqueBox::new(*b"dec3", dec3_full[8..8 + n].to_vec());
-            let entry = SampleEntryVariant::Ec3(Box::new(Ec3SampleEntry {
-                data_reference_index: 1,
-                channelcount: *channel_count,
-                samplesize: *sample_size,
-                samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dec3_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+            extra_boxes,
         }
-        CodecConfig::Eac3Joc {
+        | CodecConfig::Eac3Joc {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
             let mut dec3_full = vec![0u8; config.serialized_len() + 8];
             dec3_full[4..8].copy_from_slice(b"dec3");
             let n = config.serialize_into(&mut dec3_full[8..])?;
-            let dec3_opaque = OpaqueBox::new(*b"dec3", dec3_full[8..8 + n].to_vec());
-            let entry = SampleEntryVariant::Ec3(Box::new(Ec3SampleEntry {
+            let mut config_boxes = vec![OpaqueBox::new(*b"dec3", dec3_full[8..8 + n].to_vec())];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Ec3(Box::new(Ec3SampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dec3_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Av1 {
             config,
             width,
             height,
+            codec_fourcc,
             extra_boxes,
-        } => {
-            let visual = VisualSampleEntryFields {
+        } => Ok(SampleEntryVariant::Av01(Box::new(Av1SampleEntry {
+            codec_type: *codec_fourcc,
+            visual: VisualSampleEntryFields {
                 data_reference_index: 1,
                 width: *width,
                 height: *height,
                 ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Av01(Box::new(Av1SampleEntry {
-                visual,
-                config: config.clone(),
-                extra_boxes: extra_boxes
-                    .iter()
-                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
-                        box_type: b.box_type,
-                        data: b.data.clone(),
-                    })
-                    .collect(),
-            }));
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
-        }
+            },
+            config: config.clone(),
+            extra_boxes: extra_boxes
+                .iter()
+                .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                    box_type: b.box_type,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        }))),
         CodecConfig::Vp9 {
             config,
             width,
             height,
             extra_boxes,
-        } => {
-            let visual = VisualSampleEntryFields {
+        } => Ok(SampleEntryVariant::Vp09(Box::new(Vp9SampleEntry {
+            visual: VisualSampleEntryFields {
                 data_reference_index: 1,
                 width: *width,
                 height: *height,
                 ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Vp09(Box::new(Vp9SampleEntry {
-                visual,
-                config: config.clone(),
-                extra_boxes: extra_boxes
-                    .iter()
-                    .map(|b| crate::boxes::sample_entries::OpaqueBox {
-                        box_type: b.box_type,
-                        data: b.data.clone(),
-                    })
-                    .collect(),
-            }));
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
-        }
+            },
+            config: config.clone(),
+            extra_boxes: extra_boxes
+                .iter()
+                .map(|b| crate::boxes::sample_entries::OpaqueBox {
+                    box_type: b.box_type,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        }))),
         CodecConfig::Opus {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let dops_opaque = config_box(&DOPS_FOURCC, config)?;
-            let entry = SampleEntryVariant::Opus(Box::new(OpusSampleEntry {
+            let mut config_boxes = vec![config_box(&DOPS_FOURCC, config)?];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Opus(Box::new(OpusSampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dops_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Flac {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let dfla_opaque = config_box(&DFLA_FOURCC, config)?;
-            let entry = SampleEntryVariant::Flac(Box::new(FlacSampleEntry {
+            let mut config_boxes = vec![config_box(&DFLA_FOURCC, config)?];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Flac(Box::new(FlacSampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dfla_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Alac {
             magic_cookie,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let alac_opaque = OpaqueBox::new(*b"alac", magic_cookie.clone());
-            let entry = SampleEntryVariant::Alac(Box::new(AlacSampleEntry {
+            let mut config_boxes = vec![OpaqueBox::new(*b"alac", magic_cookie.clone())];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Alac(Box::new(AlacSampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![alac_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Apac {
             config_boxes,
             channel_count,
             sample_rate,
             sample_size,
-        } => {
-            let entry = SampleEntryVariant::Apac(Box::new(ApacSampleEntry {
-                data_reference_index: 1,
-                channelcount: *channel_count,
-                samplesize: *sample_size,
-                samplerate: (*sample_rate) << 16,
-                config_boxes: config_boxes.clone(),
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
-        }
+        } => Ok(SampleEntryVariant::Apac(Box::new(ApacSampleEntry {
+            data_reference_index: 1,
+            channelcount: *channel_count,
+            samplesize: *sample_size,
+            samplerate: (*sample_rate) << 16,
+            config_boxes: config_boxes.clone(),
+        }))),
         CodecConfig::Ac4 {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let dac4_opaque = config_box(&DAC4_FOURCC, config)?;
-            let entry = SampleEntryVariant::Ac4(Box::new(Ac4SampleEntry {
+            let mut config_boxes = vec![config_box(&DAC4_FOURCC, config)?];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Ac4(Box::new(Ac4SampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dac4_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::MpegH {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let (codec_type, config_boxes) = if config.mpegh3da_config.is_empty()
+            let (codec_type, mut config_boxes) = if config.mpegh3da_config.is_empty()
                 && config.mpegh3da_profile_level_indication == 0
                 && config.reference_channel_layout == 0
             {
@@ -612,62 +398,33 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
                 };
                 (fourcc, vec![mhac_opaque])
             };
-            let entry = SampleEntryVariant::Mha(Box::new(MhaSampleEntry {
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Mha(Box::new(MhaSampleEntry {
                 codec_type,
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
                 config_boxes,
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+            })))
         }
         CodecConfig::Mpeg2Video {
             esds,
             width,
             height,
         } => {
-            let visual = VisualSampleEntryFields {
-                data_reference_index: 1,
-                width: *width,
-                height: *height,
-                ..VisualSampleEntryFields::default()
-            };
             let mut esds_full = vec![0u8; esds.serialized_len()];
             let n = esds.serialize_into(&mut esds_full)?;
             let esds_opaque = OpaqueBox::new(*b"esds", esds_full[8..n].to_vec());
-            let entry = SampleEntryVariant::Mp4v(Box::new(Mp4vSampleEntry {
-                visual,
+            Ok(SampleEntryVariant::Mp4v(Box::new(Mp4vSampleEntry {
+                visual: VisualSampleEntryFields {
+                    data_reference_index: 1,
+                    width: *width,
+                    height: *height,
+                    ..VisualSampleEntryFields::default()
+                },
                 config_boxes: vec![esds_opaque],
-            }));
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
+            })))
         }
         CodecConfig::MpegAudio {
             esds,
@@ -675,31 +432,19 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
             let mut esds_full = vec![0u8; esds.serialized_len()];
             let n = esds.serialize_into(&mut esds_full)?;
-            let esds_opaque = OpaqueBox::new(*b"esds", esds_full[8..n].to_vec());
-            let entry = SampleEntryVariant::Mp4a(Box::new(Mp4aSampleEntry {
+            let mut config_boxes = vec![OpaqueBox::new(*b"esds", esds_full[8..n].to_vec())];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Mp4a(Box::new(Mp4aSampleEntry {
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: sample_rate << 16,
-                config_boxes: vec![esds_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::Dts {
             config,
@@ -707,152 +452,148 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             channel_count,
             sample_rate,
             sample_size,
-        } => {
-            let ddts_opaque = config_box(&DDTS_FOURCC, config)?;
-            let entry = SampleEntryVariant::Dts(Box::new(DtsSampleEntry {
-                codec_type: *codec_fourcc,
-                data_reference_index: 1,
-                channelcount: *channel_count,
-                samplesize: *sample_size,
-                samplerate: (*sample_rate) << 16,
-                config_boxes: vec![ddts_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+            extra_boxes,
         }
-        CodecConfig::DtsX {
+        | CodecConfig::DtsX {
             config,
             codec_fourcc,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let ddts_opaque = config_box(&DDTS_FOURCC, config)?;
-            let entry = SampleEntryVariant::Dts(Box::new(DtsSampleEntry {
+            let mut config_boxes = vec![config_box(&DDTS_FOURCC, config)?];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Dts(Box::new(DtsSampleEntry {
                 codec_type: *codec_fourcc,
                 data_reference_index: 1,
                 channelcount: *channel_count,
                 samplesize: *sample_size,
                 samplerate: (*sample_rate) << 16,
-                config_boxes: vec![ddts_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+                config_boxes,
+            })))
         }
         CodecConfig::TrueHd {
             config,
             channel_count,
             sample_rate,
             sample_size,
+            extra_boxes,
         } => {
-            let dmlp_opaque = config_box(b"dmlp", config)?;
-            let entry = SampleEntryVariant::Mlpa(Box::new(crate::init_segment::MlpaSampleEntry {
-                data_reference_index: 1,
-                channelcount: *channel_count,
-                samplesize: *sample_size,
-                samplerate: (*sample_rate) << 16,
-                config_boxes: vec![dmlp_opaque],
-            }));
-            (
-                entry,
-                None,
-                Some(SoundMediaHeaderBox {
-                    version: 0,
-                    flags: 0,
-                    balance: 0,
-                }),
-                None,
-                *b"soun",
-                b"SoundHandler\0".to_vec(),
-                0,
-                0,
-            )
+            let mut config_boxes = vec![config_box(b"dmlp", config)?];
+            config_boxes.extend(extra_boxes.iter().cloned());
+            Ok(SampleEntryVariant::Mlpa(Box::new(
+                crate::init_segment::MlpaSampleEntry {
+                    data_reference_index: 1,
+                    channelcount: *channel_count,
+                    samplesize: *sample_size,
+                    samplerate: (*sample_rate) << 16,
+                    config_boxes,
+                },
+            )))
         }
         CodecConfig::Vp8 {
             config,
             width,
             height,
-        } => {
-            let visual = VisualSampleEntryFields {
-                data_reference_index: 1,
-                width: *width,
-                height: *height,
-                ..VisualSampleEntryFields::default()
-            };
-            let entry = SampleEntryVariant::Vp08(Box::new(crate::vp9::Vp8SampleEntry {
-                visual,
+        } => Ok(SampleEntryVariant::Vp08(Box::new(
+            crate::vp9::Vp8SampleEntry {
+                visual: VisualSampleEntryFields {
+                    data_reference_index: 1,
+                    width: *width,
+                    height: *height,
+                    ..VisualSampleEntryFields::default()
+                },
                 config: config.clone(),
-            }));
-            (
-                entry,
-                Some(VideoMediaHeaderBox {
-                    version: 0,
-                    flags: 1,
-                    graphicsmode: 0,
-                    opcolor: [0, 0, 0],
-                }),
-                None,
-                None,
-                *b"vide",
-                b"VideoHandler\0".to_vec(),
-                (*width as u32) << 16,
-                (*height as u32) << 16,
-            )
+            },
+        ))),
+        CodecConfig::Vorbis { .. } => {
+            Err(crate::error::Error::UnsupportedCodec { codec: "Vorbis" })
         }
+        CodecConfig::Subtitle { format } => Ok(match format {
+            crate::pipeline::SubtitleFormat::Ttml => SampleEntryVariant::Stpp(Box::new(
+                crate::subtitle_entries::XmlSubtitleSampleEntry::new(""),
+            )),
+            crate::pipeline::SubtitleFormat::WebVtt => SampleEntryVariant::Wvtt(Box::new(
+                crate::subtitle_entries::WvttSampleEntry::new(""),
+            )),
+            crate::pipeline::SubtitleFormat::Cea608 => SampleEntryVariant::C608(Box::new(
+                crate::subtitle_entries::ClosedCaptionSampleEntry::default(),
+            )),
+        }),
+    }
+}
+
+fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
+    let audio = t.config.is_audio();
+    let stsd_entry = sample_entry_from_config(&t.config)?;
+    let mut stsd_entries = Vec::with_capacity(1 + t.extra_configs.len());
+    stsd_entries.push(stsd_entry);
+    for extra in &t.extra_configs {
+        stsd_entries.push(sample_entry_from_config(extra)?);
+    }
+
+    let (vmhd, smhd, nmhd, handler_type, handler_name, tkhd_w, tkhd_h) = match &t.config {
+        CodecConfig::Avc { width, height, .. }
+        | CodecConfig::Hevc { width, height, .. }
+        | CodecConfig::Vvc { width, height, .. }
+        | CodecConfig::Av1 { width, height, .. }
+        | CodecConfig::Vp9 { width, height, .. }
+        | CodecConfig::Mpeg2Video { width, height, .. }
+        | CodecConfig::Vp8 { width, height, .. } => (
+            Some(VideoMediaHeaderBox {
+                version: 0,
+                flags: 1,
+                graphicsmode: 0,
+                opcolor: [0, 0, 0],
+            }),
+            None,
+            None,
+            *b"vide",
+            b"VideoHandler\0".to_vec(),
+            (*width as u32) << 16,
+            (*height as u32) << 16,
+        ),
+        CodecConfig::Aac { .. }
+        | CodecConfig::Ac3 { .. }
+        | CodecConfig::Eac3 { .. }
+        | CodecConfig::Eac3Joc { .. }
+        | CodecConfig::Opus { .. }
+        | CodecConfig::Flac { .. }
+        | CodecConfig::Alac { .. }
+        | CodecConfig::Apac { .. }
+        | CodecConfig::Ac4 { .. }
+        | CodecConfig::MpegH { .. }
+        | CodecConfig::MpegAudio { .. }
+        | CodecConfig::Dts { .. }
+        | CodecConfig::DtsX { .. }
+        | CodecConfig::TrueHd { .. } => (
+            None,
+            Some(SoundMediaHeaderBox {
+                version: 0,
+                flags: 0,
+                balance: 0,
+            }),
+            None,
+            *b"soun",
+            b"SoundHandler\0".to_vec(),
+            0,
+            0,
+        ),
         CodecConfig::Vorbis { .. } => {
             return Err(crate::error::Error::UnsupportedCodec { codec: "Vorbis" });
         }
         CodecConfig::Subtitle { format } => {
-            let (entry, handler_type, handler_name): (SampleEntryVariant, [u8; 4], Vec<u8>) =
-                match format {
-                    crate::pipeline::SubtitleFormat::Ttml => (
-                        SampleEntryVariant::Stpp(Box::new(
-                            crate::subtitle_entries::XmlSubtitleSampleEntry::new(""),
-                        )),
-                        *b"subt",
-                        b"SubtitleHandler\0".to_vec(),
-                    ),
-                    crate::pipeline::SubtitleFormat::WebVtt => (
-                        SampleEntryVariant::Wvtt(Box::new(
-                            crate::subtitle_entries::WvttSampleEntry::new(""),
-                        )),
-                        *b"text",
-                        b"SubtitleHandler\0".to_vec(),
-                    ),
-                    crate::pipeline::SubtitleFormat::Cea608 => (
-                        SampleEntryVariant::C608(Box::new(
-                            crate::subtitle_entries::ClosedCaptionSampleEntry::default(),
-                        )),
-                        *b"subt",
-                        b"SubtitleHandler\0".to_vec(),
-                    ),
-                };
+            let (handler_type, handler_name) = match format {
+                crate::pipeline::SubtitleFormat::Ttml => (*b"subt", b"SubtitleHandler\0".to_vec()),
+                crate::pipeline::SubtitleFormat::WebVtt => {
+                    (*b"text", b"SubtitleHandler\0".to_vec())
+                }
+                crate::pipeline::SubtitleFormat::Cea608 => {
+                    (*b"subt", b"SubtitleHandler\0".to_vec())
+                }
+            };
             (
-                entry,
                 None,
                 None,
                 Some(crate::init_segment::NullMediaHeaderBox {
@@ -872,7 +613,7 @@ fn build_trak(t: &TrackSpec) -> Result<TrackBox> {
             StblChild::Stsd(SampleDescriptionBox {
                 version: 0,
                 flags: 0,
-                entries: vec![stsd_entry],
+                entries: stsd_entries,
             }),
             StblChild::Stts(TimeToSampleBox {
                 version: 0,

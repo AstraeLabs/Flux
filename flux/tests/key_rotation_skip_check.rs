@@ -31,6 +31,7 @@ fn skipping_the_checks_is_refused_when_one_kid_has_several_keys() {
         format: None,
         tracks: Vec::new(),
         keys: vec![format!("{KID}:{WRONG_1}"), format!("{KID}:{KEY_A}")],
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,

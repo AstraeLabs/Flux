@@ -21,11 +21,13 @@ use crate::movie_fragment::{
 
 const KEY_LEN: usize = 16;
 
-/// Content keys indexed by KID. Multiple keys per KID are supported (for same-KID key rotation);
+/// Content keys indexed by KID or by numeric track ID (`--key <TRACK_ID>:<KEY>`).
+/// Multiple keys per KID or track ID are supported (for same-KID key rotation);
 /// key bytes are wiped on drop and never printed.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeyMap {
     keys: BTreeMap<[u8; KEY_LEN], Vec<zeroize::Zeroizing<[u8; KEY_LEN]>>>,
+    track_keys: BTreeMap<u32, Vec<zeroize::Zeroizing<[u8; KEY_LEN]>>>,
 }
 
 impl core::fmt::Debug for KeyMap {
@@ -49,10 +51,12 @@ impl core::fmt::Debug for KeyMap {
                 Ok(())
             }
         }
-        let total: usize = self.keys.values().map(Vec::len).sum();
+        let total: usize = self.keys.values().map(Vec::len).sum::<usize>()
+            + self.track_keys.values().map(Vec::len).sum::<usize>();
         f.debug_struct("KeyMap")
             .field("keys", &total)
             .field("kids", &Kids(&self.keys))
+            .field("tracks", &self.track_keys.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -61,6 +65,7 @@ impl KeyMap {
     pub fn new() -> Self {
         Self {
             keys: BTreeMap::new(),
+            track_keys: BTreeMap::new(),
         }
     }
 
@@ -88,8 +93,23 @@ impl KeyMap {
         }
     }
 
+    /// Add a candidate key addressed by MP4/WebM numeric `track_id` (Bento4 `--key <ID>:<KEY>`).
+    pub fn add_track_key(&mut self, track_id: u32, key: [u8; KEY_LEN]) {
+        let slot = self.track_keys.entry(track_id).or_default();
+        if !slot.iter().any(|k| **k == key) {
+            slot.push(zeroize::Zeroizing::new(key));
+        }
+    }
+
     pub fn get(&self, kid: &[u8; KEY_LEN]) -> Option<&[u8; KEY_LEN]> {
         self.keys.get(kid).and_then(|v| v.first()).map(|k| &**k)
+    }
+
+    pub fn get_track(&self, track_id: u32) -> Option<&[u8; KEY_LEN]> {
+        self.track_keys
+            .get(&track_id)
+            .and_then(|v| v.first())
+            .map(|k| &**k)
     }
 
     /// All candidate keys registered for `kid`, in insertion order.
@@ -102,19 +122,44 @@ impl KeyMap {
             .map(|k| &**k)
     }
 
+    /// All candidate keys applicable to `(track_id, kid)`, preferring explicit
+    /// KID matches and appending any track-ID keys (deduplicated).
+    pub fn get_all_for_track(&self, track_id: u32, kid: &[u8; KEY_LEN]) -> Vec<&[u8; KEY_LEN]> {
+        let mut out: Vec<&[u8; KEY_LEN]> = Vec::new();
+        for k in self.get_all(kid) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        if let Some(tkeys) = self.track_keys.get(&track_id) {
+            for k in tkeys {
+                let kr: &[u8; KEY_LEN] = k;
+                if !out.contains(&kr) {
+                    out.push(kr);
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `kid` has more than one candidate key registered (same-KID key rotation).
     pub fn has_multiple_keys(&self, kid: &[u8; KEY_LEN]) -> bool {
         self.keys.get(kid).is_some_and(|v| v.len() > 1)
     }
 
-    /// Whether any KID in this map has more than one candidate key.
+    /// Whether `(track_id, kid)` has more than one candidate key registered.
+    pub fn has_multiple_keys_for_track(&self, track_id: u32, kid: &[u8; KEY_LEN]) -> bool {
+        self.get_all_for_track(track_id, kid).len() > 1
+    }
+
+    /// Whether any KID or track ID in this map has more than one candidate key.
     pub fn any_multiple_keys(&self) -> bool {
-        self.keys.values().any(|v| v.len() > 1)
+        self.keys.values().any(|v| v.len() > 1) || self.track_keys.values().any(|v| v.len() > 1)
     }
 
     /// If this map contains exactly one `(kid, key)` entry, return it (used for FairPlay `cbc2` `<IV>:<KEY>`).
     pub fn single_entry(&self) -> Option<(&[u8; KEY_LEN], &[u8; KEY_LEN])> {
-        if self.keys.len() == 1 {
+        if self.keys.len() == 1 && self.track_keys.is_empty() {
             let (kid, vals) = self.keys.iter().next()?;
             if vals.len() == 1 {
                 return Some((kid, &*vals[0]));
@@ -139,6 +184,9 @@ pub(crate) struct TrackCrypto {
 impl TrackCrypto {
     pub(crate) fn resolve_default_key<'a>(&self, keys: &'a KeyMap) -> Option<&'a [u8; KEY_LEN]> {
         if let Some(k) = keys.get(&self.tenc.default_kid) {
+            return Some(k);
+        }
+        if let Some(k) = keys.get_track(self.track_id) {
             return Some(k);
         }
         if self.tenc.default_kid == [0u8; KEY_LEN] {
@@ -438,10 +486,13 @@ fn resolve_zero_kid_from_widevine_pssh(moov: &[u8]) -> Option<[u8; 16]> {
 }
 
 fn patch_zero_kids_from_pssh(moov: &[u8], tracks: &mut [TrackCrypto]) {
-    if !tracks
-        .iter()
-        .any(|t| t.tenc.default_is_protected != 0 && t.tenc.default_kid == [0u8; 16])
-    {
+    let any_zero_kid = tracks.iter().any(|t| {
+        (t.tenc.default_is_protected != 0 && t.tenc.default_kid == [0u8; 16])
+            || t.stsd_tencs
+                .values()
+                .any(|st| st.default_is_protected != 0 && st.default_kid == [0u8; 16])
+    });
+    if !any_zero_kid {
         return;
     }
     let Some(real_kid) = resolve_zero_kid_from_widevine_pssh(moov) else {
@@ -676,6 +727,7 @@ fn unprotected_track_spec(trak: &[u8]) -> Result<Option<ProtectedTrackSpec>> {
         track_id: spec.track_id,
         timescale: spec.timescale,
         codec_config: spec.config,
+        extra_configs: spec.extra_configs,
         edit_list: spec.edit_list,
     }))
 }
@@ -870,6 +922,7 @@ fn parse_one_aux_entry(aux: &[u8], per_sample_iv_size: u8) -> Option<SampleEncry
 pub(crate) struct SeigGroup {
     pub is_protected: bool,
     pub kid: Option<[u8; 16]>,
+    pub constant_iv: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -950,6 +1003,7 @@ fn parse_seig_entry(b: &[u8], _sgpd_version: u8) -> Result<SeigGroup> {
         return Ok(SeigGroup {
             is_protected: false,
             kid: None,
+            constant_iv: None,
         });
     }
     if b.len() < 20 {
@@ -961,10 +1015,23 @@ fn parse_seig_entry(b: &[u8], _sgpd_version: u8) -> Result<SeigGroup> {
     }
     let mut kid = [0u8; 16];
     kid.copy_from_slice(&b[4..20]);
-    let _ = per_sample_iv_size;
+    let constant_iv = if per_sample_iv_size == 0 && b.len() > 20 {
+        let iv_len = b[20] as usize;
+        if b.len() < 21 + iv_len {
+            return Err(Error::BufferTooShort {
+                need: 21 + iv_len,
+                have: b.len(),
+                what: "seig constant_IV",
+            });
+        }
+        Some(b[21..21 + iv_len].to_vec())
+    } else {
+        None
+    };
     Ok(SeigGroup {
         is_protected: true,
         kid: Some(kid),
+        constant_iv,
     })
 }
 
@@ -1023,12 +1090,14 @@ fn parse_seig_sample_groups(body: &[u8], sample_count: usize) -> Result<Vec<u32>
     Ok(out)
 }
 
+fn find_seig_box<'a>(container: &'a [u8], box_type: &'a [u8; 4]) -> Option<&'a [u8]> {
+    iter_child_boxes(container, box_type)
+        .filter_map(|b| b.get(BOX_HEADER_MIN_SIZE..))
+        .find(|body| body.get(4..8) == Some(SEIG_GROUPING_TYPE.as_slice()))
+}
+
 fn parse_seig_from_stbl(stbl: &[u8]) -> Option<SeigData> {
-    let sgpd = find_box(stbl, b"sgpd")?;
-    let body = &sgpd[BOX_HEADER_MIN_SIZE..];
-    if body.len() < 8 || &body[4..8] != SEIG_GROUPING_TYPE {
-        return None;
-    }
+    let body = find_seig_box(stbl, b"sgpd")?;
     parse_seig_groups(body)
         .ok()
         .map(|groups| SeigData { groups })
@@ -1151,37 +1220,50 @@ fn harvest_fragment_senc(
                 }
             };
 
-            let seig_groups = find_box(traf, b"sgpd")
-                .and_then(|b| b.get(BOX_HEADER_MIN_SIZE..))
-                .filter(|b| b.get(4..8) == Some(SEIG_GROUPING_TYPE.as_slice()))
+            let seig_groups = find_seig_box(traf, b"sgpd")
                 .and_then(|b| parse_seig_groups(b).ok())
                 .or_else(|| crypto.seig.as_ref().map(|d| d.groups.clone()));
-            let local_groups = find_box(traf, b"sbgp")
-                .and_then(|b| b.get(BOX_HEADER_MIN_SIZE..))
-                .filter(|b| b.get(4..8) == Some(SEIG_GROUPING_TYPE.as_slice()))
-                .and_then(|b| {
-                    traf_trun_sample_count(traf)
-                        .ok()
-                        .and_then(|sc| parse_seig_sample_groups(b, sc).ok())
-                });
+            let local_groups = find_seig_box(traf, b"sbgp").and_then(|b| {
+                traf_trun_sample_count(traf)
+                    .ok()
+                    .and_then(|sc| parse_seig_sample_groups(b, sc).ok())
+            });
 
             if let (Some(lg), Some(groups)) = (&local_groups, seig_groups) {
+                let is_const_iv_mode = frag_tenc.default_per_sample_iv_size == 0;
                 for (i, mut base) in base_entries.into_iter().enumerate() {
                     let had_iv = base.is_encrypted && !base.initialization_vector.is_empty();
                     let g = lg.get(i).copied().unwrap_or(0);
-                    let (enc, kid) = if g == 0 {
-                        (had_iv && !is_clear_lead, None)
+                    let (enc, kid, grp_civ) = if g == 0 {
+                        (
+                            (had_iv || is_const_iv_mode)
+                                && !is_clear_lead
+                                && frag_tenc.default_is_protected != 0,
+                            None,
+                            None,
+                        )
                     } else if let Some(grp) = groups.get((g - 1) as usize) {
                         if !grp.is_protected {
-                            (had_iv, None)
+                            (had_iv, None, None)
                         } else {
-                            (true, grp.kid)
+                            (true, grp.kid, grp.constant_iv.as_deref())
                         }
                     } else {
-                        (had_iv && !is_clear_lead, None)
+                        (
+                            (had_iv || is_const_iv_mode)
+                                && !is_clear_lead
+                                && frag_tenc.default_is_protected != 0,
+                            None,
+                            None,
+                        )
                     };
                     base.is_encrypted = enc;
                     base.explicit_kid = kid;
+                    if enc && base.initialization_vector.is_empty() {
+                        if let Some(civ) = grp_civ.or(frag_tenc.default_constant_iv.as_deref()) {
+                            base.initialization_vector = civ.to_vec();
+                        }
+                    }
                     crypto.samples.push(base);
                 }
                 continue;
@@ -1242,6 +1324,63 @@ fn traf_trun_sample_count(traf: &[u8]) -> Result<usize> {
     Ok(total)
 }
 
+fn is_sinf_type(fourcc: &[u8]) -> bool {
+    matches!(fourcc, b"sinf" | b"4snf")
+}
+
+fn find_sinf_in_entry(entry: &[u8]) -> Option<&[u8]> {
+    let ty = entry.get(4..8)?;
+    if !matches!(ty, b"encv" | b"enca" | b"encs" | b"enct") {
+        return None;
+    }
+    let child_start = match ty {
+        b"encv" => BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR,
+        b"enca" => audio_entry_child_start(entry),
+        b"encs" | b"enct" => BOX_HEADER_MIN_SIZE + 8,
+        _ => 0,
+    };
+    let mut found: Option<&[u8]> = None;
+    if child_start <= entry.len() {
+        let mut fallback: Option<&[u8]> = None;
+        for sinf in iter_boxes(&entry[child_start..]).filter(|b| is_sinf_type(&b[4..8])) {
+            if fallback.is_none() {
+                fallback = Some(sinf);
+            }
+            let recognized = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)
+                .ok()
+                .and_then(|p| p.scheme_type)
+                .is_some_and(|s| CencScheme::from_four_cc(&s.scheme_type).is_some());
+            if recognized {
+                found = Some(sinf);
+                break;
+            }
+        }
+        if found.is_none() {
+            found = fallback;
+        }
+    }
+    if found.is_none() {
+        found = scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8);
+    }
+    found
+}
+
+fn audio_entry_child_start(entry: &[u8]) -> usize {
+    let fixed = BOX_HEADER_MIN_SIZE;
+    if fixed + 10 <= entry.len() {
+        let version = u16::from_be_bytes([entry[fixed + 8], entry[fixed + 9]]);
+        fixed
+            + match version {
+                0 => 28,
+                1 => 44,
+                2 => 64,
+                _ => 28,
+            }
+    } else {
+        fixed + 28
+    }
+}
+
 fn find_sinf_in_stsd(stsd: &[u8]) -> Option<&[u8]> {
     find_sinf_in_stsd_indexed(stsd).map(|(sinf, _index)| sinf)
 }
@@ -1252,40 +1391,8 @@ fn find_sinf_in_stsd_indexed(stsd: &[u8]) -> Option<(&[u8], u32)> {
         return None;
     }
     for (i, entry) in iter_boxes(&stsd[body_start..]).enumerate() {
-        let ty = &entry[4..8];
-        if matches!(ty, b"encv" | b"enca" | b"encs" | b"enct") {
-            let child_start = match ty {
-                b"encv" => BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR,
-                b"enca" => BOX_HEADER_MIN_SIZE + 28,
-                b"encs" | b"enct" => BOX_HEADER_MIN_SIZE + 8,
-                _ => 0,
-            };
-            let mut found: Option<&[u8]> = None;
-            if child_start <= entry.len() {
-                let mut fallback: Option<&[u8]> = None;
-                for sinf in iter_boxes(&entry[child_start..]).filter(|b| &b[4..8] == b"sinf") {
-                    if fallback.is_none() {
-                        fallback = Some(sinf);
-                    }
-                    let recognized = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)
-                        .ok()
-                        .and_then(|p| p.scheme_type)
-                        .is_some_and(|s| CencScheme::from_four_cc(&s.scheme_type).is_some());
-                    if recognized {
-                        found = Some(sinf);
-                        break;
-                    }
-                }
-                if found.is_none() {
-                    found = fallback;
-                }
-            }
-            if found.is_none() {
-                found = scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8);
-            }
-            if let Some(sinf) = found {
-                return Some((sinf, (i + 1) as u32));
-            }
+        if let Some(sinf) = find_sinf_in_entry(entry) {
+            return Some((sinf, (i + 1) as u32));
         }
     }
     None
@@ -1294,7 +1401,7 @@ fn find_sinf_in_stsd_indexed(stsd: &[u8]) -> Option<(&[u8], u32)> {
 fn scan_for_sinf(entry: &[u8], from: usize) -> Option<&[u8]> {
     let mut off = from;
     while off + BOX_HEADER_MIN_SIZE <= entry.len() {
-        if &entry[off + 4..off + 8] == b"sinf" {
+        if is_sinf_type(&entry[off + 4..off + 8]) {
             let size = u32::from_be_bytes(entry[off..off + 4].try_into().ok()?) as usize;
             if size >= BOX_HEADER_MIN_SIZE && off + size <= entry.len() {
                 return Some(&entry[off..off + size]);
@@ -1324,24 +1431,7 @@ fn harvest_stsd_tencs(stsd: &[u8]) -> BTreeMap<u32, TrackEncryptionBox> {
         return out;
     }
     for (i, entry) in iter_boxes(&stsd[body_start..]).enumerate() {
-        let ty = &entry[4..8];
-        if !matches!(ty, b"encv" | b"enca" | b"encs" | b"enct") {
-            continue;
-        }
-        let child_start = match ty {
-            b"encv" => BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR,
-            b"enca" => BOX_HEADER_MIN_SIZE + 28,
-            b"encs" | b"enct" => BOX_HEADER_MIN_SIZE + 8,
-            _ => 0,
-        };
-        let sinf = if child_start <= entry.len() {
-            iter_boxes(&entry[child_start..])
-                .find(|b| &b[4..8] == b"sinf")
-                .or_else(|| scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8))
-        } else {
-            scan_for_sinf(entry, BOX_HEADER_MIN_SIZE + 8)
-        };
-        if let Some(sinf) = sinf
+        if let Some(sinf) = find_sinf_in_entry(entry)
             && let Ok(parsed) = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)
             && let Some(tenc) = parsed.scheme_info.and_then(|si| si.tenc)
         {
@@ -1351,15 +1441,11 @@ fn harvest_stsd_tencs(stsd: &[u8]) -> BTreeMap<u32, TrackEncryptionBox> {
     out
 }
 
-fn find_protected_entry<'a>(stsd: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
-    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
-    iter_boxes(&stsd[body_start.min(stsd.len())..]).find(|entry| &entry[4..8] == wanted)
-}
-
 pub(crate) struct ProtectedTrackSpec {
     pub(crate) track_id: u32,
     pub(crate) timescale: u32,
     pub(crate) codec_config: crate::pipeline::CodecConfig,
+    pub(crate) extra_configs: Vec<crate::pipeline::CodecConfig>,
     pub(crate) edit_list: Option<crate::timing::EditListBox>,
 }
 
@@ -1379,7 +1465,7 @@ fn collect_encv_extra_boxes(
     iter_boxes(&entry[child_start..])
         .filter_map(|b| {
             let bt: [u8; 4] = b[4..8].try_into().ok()?;
-            if &bt == primary_fourcc || &bt == b"sinf" {
+            if &bt == primary_fourcc || is_sinf_type(&bt) {
                 return None;
             }
             Some(crate::init_segment::OpaqueBox::new(
@@ -1390,30 +1476,42 @@ fn collect_encv_extra_boxes(
         .collect()
 }
 
-fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<ProtectedTrackSpec>> {
+fn parse_clear_stsd_entry(entry: &[u8]) -> Result<Option<crate::pipeline::CodecConfig>> {
+    let total = 16usize
+        .checked_add(entry.len())
+        .ok_or(Error::InvalidInput("stsd entry size overflow"))?;
+    let total_u32 = u32::try_from(total)
+        .map_err(|_| Error::InvalidInput("stsd entry exceeds 4 GiB"))?;
+    let mut wrapped = Vec::with_capacity(total);
+    wrapped.extend_from_slice(&total_u32.to_be_bytes());
+    wrapped.extend_from_slice(b"stsd");
+    wrapped.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    wrapped.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    wrapped.extend_from_slice(entry);
+    let parsed = crate::init_segment::SampleDescriptionBox::parse(&wrapped)?;
+    let Some(variant) = parsed.entries.first() else {
+        return Ok(None);
+    };
+    match crate::media::codec_config_from_entry(variant) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(Error::UnsupportedSampleEntry { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_protected_stsd_entry(entry: &[u8]) -> Result<Option<crate::pipeline::CodecConfig>> {
     use crate::AVCConfigurationBox;
     use crate::HEVCConfigurationBox;
     use crate::pipeline::CodecConfig;
 
-    let Some(stbl) = descend(trak, &[b"mdia", b"minf", b"stbl"]) else {
-        return Ok(None);
-    };
-    let timescale = descend(trak, &[b"mdia"])
-        .and_then(|mdia| find_box(mdia, b"mdhd"))
-        .and_then(mdhd_timescale)
-        .unwrap_or(movie_timescale);
-
-    let Some(stsd) = find_box(stbl, b"stsd") else {
-        return Ok(None);
-    };
-    let Some(sinf) = find_sinf_in_stsd(stsd) else {
-        return Ok(None);
+    let Some(sinf) = find_sinf_in_entry(entry) else {
+        return parse_clear_stsd_entry(entry);
     };
     let sinf_parsed = crate::cenc::ProtectionSchemeInfoBox::parse(sinf)?;
     let original_format = sinf_parsed.original_format.data_format;
     let codec_config = match &original_format {
         b"avc1" | b"avc2" | b"avc3" | b"avc4" | b"dvav" | b"dva1" => {
-            let (avc_config, entry_width, entry_height) = find_avcc_config(stsd)?;
+            let (avc_config, entry_width, entry_height) = find_avcc_config_in_entry(entry)?;
             let (width, height) = if entry_width != 0 && entry_height != 0 {
                 (entry_width, entry_height)
             } else {
@@ -1421,19 +1519,16 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     .dimensions()
                     .unwrap_or((entry_width, entry_height))
             };
-            let extra_boxes = find_protected_entry(stsd, b"encv")
-                .map(|e| collect_encv_extra_boxes(e, b"avcC"))
-                .unwrap_or_default();
             CodecConfig::Avc {
                 config: AVCConfigurationBox::new(avc_config),
                 width,
                 height,
                 codec_fourcc: original_format,
-                extra_boxes,
+                extra_boxes: collect_encv_extra_boxes(entry, b"avcC"),
             }
         }
         b"hvc1" | b"hev1" | b"hvc2" | b"hev2" | b"dvhe" | b"dvh1" => {
-            let (hevc_config, entry_width, entry_height) = find_hvcc_config(stsd)?;
+            let (hevc_config, entry_width, entry_height) = find_hvcc_config_in_entry(entry)?;
             let (width, height) = if entry_width != 0 && entry_height != 0 {
                 (entry_width, entry_height)
             } else {
@@ -1441,21 +1536,15 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     .dimensions()
                     .unwrap_or((entry_width, entry_height))
             };
-            let extra_boxes = find_protected_entry(stsd, b"encv")
-                .map(|e| collect_encv_extra_boxes(e, b"hvcC"))
-                .unwrap_or_default();
             CodecConfig::Hevc {
                 config: HEVCConfigurationBox::new(hevc_config),
                 width,
                 height,
                 codec_fourcc: original_format,
-                extra_boxes,
+                extra_boxes: collect_encv_extra_boxes(entry, b"hvcC"),
             }
         }
         b"av01" | b"dav1" => {
-            let entry = find_protected_entry(stsd, b"encv").ok_or(Error::UnexpectedBox {
-                expected: "encv entry for av01/dav1 original_format",
-            })?;
             let av1 = crate::av1::Av1SampleEntry::parse_entry(entry)?;
             let (width, height) = if av1.visual.width != 0 && av1.visual.height != 0 {
                 (av1.visual.width, av1.visual.height)
@@ -1468,13 +1557,11 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 config: av1.config,
                 width,
                 height,
+                codec_fourcc: original_format,
                 extra_boxes: collect_encv_extra_boxes(entry, b"av1C"),
             }
         }
         b"vp09" => {
-            let entry = find_protected_entry(stsd, b"encv").ok_or(Error::UnexpectedBox {
-                expected: "encv entry for vp09 original_format",
-            })?;
             let vp9 = crate::vp9::Vp9SampleEntry::parse_entry(entry)?;
             CodecConfig::Vp9 {
                 config: vp9.config,
@@ -1484,9 +1571,6 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             }
         }
         b"vp08" => {
-            let entry = find_protected_entry(stsd, b"encv").ok_or(Error::UnexpectedBox {
-                expected: "encv entry for vp08 original_format",
-            })?;
             let vp8 = crate::vp9::Vp8SampleEntry::parse_entry(entry)?;
             CodecConfig::Vp8 {
                 config: vp8.config,
@@ -1495,9 +1579,6 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             }
         }
         b"vvc1" | b"vvi1" => {
-            let entry = find_protected_entry(stsd, b"encv").ok_or(Error::UnexpectedBox {
-                expected: "encv entry for vvc1/vvi1 original_format",
-            })?;
             let vvc = crate::sample_entries::VVCSampleEntry::bare_parse(entry)?;
             let (width, height) = vvc
                 .config
@@ -1508,13 +1589,11 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 config: vvc.config,
                 width,
                 height,
+                codec_fourcc: original_format,
                 extra_boxes: collect_encv_extra_boxes(entry, b"vvcC"),
             }
         }
         b"mp4v" => {
-            let entry = find_protected_entry(stsd, b"encv").ok_or(Error::UnexpectedBox {
-                expected: "encv entry for mp4v original_format",
-            })?;
             let mp4v = crate::sample_entries::Mp4vSampleEntry::bare_parse(entry)?;
             let esds = crate::mp4esds::EsdsBox::parse_body(crate::media::config_box_body(
                 &mp4v.config_boxes,
@@ -1527,7 +1606,11 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             }
         }
         b"mp4a" => {
-            let (esds, channel_count, sample_rate, sample_size) = find_esds_config(stsd)?;
+            let (channel_count, sample_rate, sample_size, boxes) = parse_audio_entry_params(entry)?;
+            let esds = crate::mp4esds::EsdsBox::parse_body(crate::media::config_box_body(
+                &boxes, b"esds",
+            )?)?;
+            let extra_boxes = crate::media::collect_audio_extra_boxes(&boxes, &[b"esds"]);
             const OTI_MPEG2_AUDIO: u8 = 0x69;
             const OTI_MPEG1_AUDIO: u8 = 0x6B;
             let oti = esds
@@ -1542,6 +1625,7 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     channel_count,
                     sample_rate,
                     sample_size,
+                    extra_boxes,
                 }
             } else {
                 CodecConfig::Aac {
@@ -1549,13 +1633,11 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     channel_count,
                     sample_rate,
                     sample_size,
+                    extra_boxes,
                 }
             }
         }
         b"Opus" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for Opus original_format",
-            })?;
             let opus = crate::init_segment::OpusSampleEntry::parse(entry)?;
             let config = crate::opus::OpusSpecificBox::parse(crate::media::config_box_body(
                 &opus.config_boxes,
@@ -1566,12 +1648,10 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: opus.channelcount,
                 sample_rate: opus.samplerate >> 16,
                 sample_size: opus.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&opus.config_boxes, &[b"dOps"]),
             }
         }
         b"fLaC" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for fLaC original_format",
-            })?;
             let flac = crate::init_segment::FlacSampleEntry::parse(entry)?;
             let config = crate::flac::FlacSpecificBox::parse(crate::media::config_box_body(
                 &flac.config_boxes,
@@ -1582,12 +1662,10 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: flac.channelcount,
                 sample_rate: flac.samplerate >> 16,
                 sample_size: flac.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&flac.config_boxes, &[b"dfLa"]),
             }
         }
         b"alac" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for alac original_format",
-            })?;
             let alac = parse_audio_entry_params(entry)?;
             let magic_cookie = crate::media::config_box_body(&alac.3, b"alac")?.to_vec();
             let (channel_count, sample_rate, sample_size) = crate::media::alac_params_from_cookie(
@@ -1601,18 +1679,12 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count,
                 sample_rate,
                 sample_size,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&alac.3, &[b"alac"]),
             }
         }
         b"apac" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for apac original_format",
-            })?;
             let apac = parse_audio_entry_params(entry)?;
-            let config_boxes = apac
-                .3
-                .into_iter()
-                .filter(|b| &b.box_type != b"sinf")
-                .collect();
+            let config_boxes = crate::media::collect_audio_extra_boxes(&apac.3, &[]);
             CodecConfig::Apac {
                 config_boxes,
                 channel_count: apac.0,
@@ -1621,9 +1693,6 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             }
         }
         b"ac-3" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for ac-3 original_format",
-            })?;
             let ac3 = crate::init_segment::Ac3SampleEntry::parse(entry)?;
             let config = crate::ac3::Ac3SpecificBox::parse(crate::media::config_box_body(
                 &ac3.config_boxes,
@@ -1634,12 +1703,10 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: ac3.channelcount,
                 sample_rate: ac3.samplerate >> 16,
                 sample_size: ac3.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&ac3.config_boxes, &[b"dac3"]),
             }
         }
         b"ec-3" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for ec-3 original_format",
-            })?;
             let ec3 = crate::init_segment::Ec3SampleEntry::parse(entry)?;
             let config = crate::ac3::Ec3SpecificBox::parse(crate::media::config_box_body(
                 &ec3.config_boxes,
@@ -1650,12 +1717,10 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: ec3.channelcount,
                 sample_rate: ec3.samplerate >> 16,
                 sample_size: ec3.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&ec3.config_boxes, &[b"dec3"]),
             }
         }
         b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" | b"dtsx" | b"dtsy" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for DTS original_format",
-            })?;
             let dts = crate::init_segment::DtsSampleEntry::parse(entry)?;
             let ddts_body = crate::media::config_box_body(&dts.config_boxes, b"ddts")
                 .or_else(|_| crate::media::config_box_body(&dts.config_boxes, b"udts"));
@@ -1666,16 +1731,15 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                     channel_count: dts.channelcount,
                     sample_rate: dts.samplerate >> 16,
                     sample_size: dts.samplesize,
+                    extra_boxes: crate::media::collect_audio_extra_boxes(
+                        &dts.config_boxes,
+                        &[b"ddts", b"udts"],
+                    ),
                 },
-                Err(_) => {
-                    return Ok(None);
-                }
+                Err(_) => return Ok(None),
             }
         }
         b"mha1" | b"mha2" | b"mhm1" | b"mhm2" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for mha1/mha2/mhm1/mhm2 original_format",
-            })?;
             let mha = crate::init_segment::MhaSampleEntry::parse(entry)?;
             let is_multi_stream = matches!(&original_format, b"mhm1" | b"mhm2");
             let config = match crate::media::config_box_body(
@@ -1684,7 +1748,6 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
             ) {
                 Ok(body) => crate::mpegh::MHADecoderConfigurationRecord::parse(body)?,
                 Err(_) if is_multi_stream => {
-                    // ISO/IEC 23008-3 §20.6: mhaC is optional for mhm1/mhm2 (in-band MHAS config).
                     crate::mpegh::MHADecoderConfigurationRecord::new(0, 0, Vec::new())
                 }
                 Err(e) => return Err(e),
@@ -1694,12 +1757,13 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: mha.channelcount,
                 sample_rate: mha.samplerate >> 16,
                 sample_size: mha.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(
+                    &mha.config_boxes,
+                    &[&crate::mpegh::MHAC_FOURCC],
+                ),
             }
         }
         b"ac-4" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for ac-4 original_format",
-            })?;
             let ac4 = crate::init_segment::Ac4SampleEntry::parse(entry)?;
             let config = crate::ac4::Ac4SpecificBox::parse(crate::media::config_box_body(
                 &ac4.config_boxes,
@@ -1710,12 +1774,13 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: ac4.channelcount,
                 sample_rate: ac4.samplerate >> 16,
                 sample_size: ac4.samplesize,
+                extra_boxes: crate::media::collect_audio_extra_boxes(
+                    &ac4.config_boxes,
+                    &[&crate::ac4::DAC4_FOURCC],
+                ),
             }
         }
         b"mlpa" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for mlpa original_format",
-            })?;
             let mlpa = parse_audio_entry_params(entry)?;
             let config = crate::codec::mlp::MlpSpecificBox::parse(crate::media::config_box_body(
                 &mlpa.3, b"dmlp",
@@ -1725,12 +1790,10 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
                 channel_count: mlpa.0,
                 sample_rate: mlpa.1,
                 sample_size: mlpa.2,
+                extra_boxes: crate::media::collect_audio_extra_boxes(&mlpa.3, &[b"dmlp"]),
             }
         }
         b"vorb" | b"vor1" => {
-            let entry = find_protected_entry(stsd, b"enca").ok_or(Error::UnexpectedBox {
-                expected: "enca entry for vorb original_format",
-            })?;
             let vorb = parse_audio_entry_params(entry)?;
             let esds = crate::mp4esds::EsdsBox::parse_body(crate::media::config_box_body(
                 &vorb.3, b"esds",
@@ -1756,10 +1819,42 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
         b"c608" => CodecConfig::Subtitle {
             format: crate::ir::SubtitleFormat::Cea608,
         },
-        _ => {
-            return Ok(None);
-        }
+        _ => return Ok(None),
     };
+    Ok(Some(codec_config))
+}
+
+fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<ProtectedTrackSpec>> {
+    let Some(stbl) = descend(trak, &[b"mdia", b"minf", b"stbl"]) else {
+        return Ok(None);
+    };
+    let timescale = descend(trak, &[b"mdia"])
+        .and_then(|mdia| find_box(mdia, b"mdhd"))
+        .and_then(mdhd_timescale)
+        .unwrap_or(movie_timescale);
+
+    let Some(stsd) = find_box(stbl, b"stsd") else {
+        return Ok(None);
+    };
+    if find_sinf_in_stsd(stsd).is_none() {
+        return Ok(None);
+    }
+
+    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
+    let mut configs = Vec::new();
+    for entry in iter_boxes(&stsd[body_start.min(stsd.len())..]) {
+        if let Some(cfg) = parse_protected_stsd_entry(entry)? {
+            configs.push(cfg);
+        } else if !configs.is_empty() {
+            break;
+        }
+    }
+    if configs.is_empty() {
+        return Ok(None);
+    }
+    let mut it = configs.into_iter();
+    let codec_config = it.next().unwrap();
+    let extra_configs: Vec<_> = it.collect();
 
     let tkhd = find_box(trak, b"tkhd").ok_or(Error::UnexpectedBox { expected: "tkhd" })?;
     let track_id = crate::init_segment::TrackHeaderBox::parse(tkhd)?.track_id;
@@ -1768,6 +1863,7 @@ fn protected_track_spec(trak: &[u8], movie_timescale: u32) -> Result<Option<Prot
         track_id,
         timescale,
         codec_config,
+        extra_configs,
         edit_list: track_edit_list(trak),
     }))
 }
@@ -1915,7 +2011,8 @@ fn stsd_has_residual_protection_markers(stsd: &[u8]) -> bool {
     iter_boxes(&stsd[body_start..]).any(|entry| {
         entry.len() >= 8
             && (matches!(&entry[4..8], b"encv" | b"enca" | b"encs" | b"enct")
-                || find_box(entry, b"sinf").is_some())
+                || find_box(entry, b"sinf").is_some()
+                || find_box(entry, b"4snf").is_some())
     })
 }
 
@@ -2014,6 +2111,7 @@ fn demux_protected(file: &[u8]) -> Result<Media> {
             TrackSpec::new(spec.track_id, spec.timescale, spec.codec_config),
             samples,
         );
+        track.spec.extra_configs = spec.extra_configs;
         track.spec.edit_list = spec.edit_list;
         tracks.push(track);
     }
@@ -2211,6 +2309,7 @@ pub(crate) struct FragmentSampleLayout {
     pub(crate) pts: i64,
     pub(crate) duration: u32,
     pub(crate) is_sync: bool,
+    pub(crate) sample_description_index: u32,
 }
 
 #[cfg(any(test, feature = "cli"))]
@@ -2228,6 +2327,10 @@ pub(crate) fn fragment_sample_layout(
             continue;
         }
         let trex = trex_defaults.get(&tfhd.track_id);
+        let sdi = tfhd
+            .sample_description_index
+            .or_else(|| trex.and_then(|t| t.default_sample_description_index))
+            .unwrap_or(1);
         let seed = traf
             .tfdt
             .as_ref()
@@ -2259,6 +2362,7 @@ pub(crate) fn fragment_sample_layout(
                     pts,
                     duration,
                     is_sync,
+                    sample_description_index: sdi,
                 });
                 *dts_cursor += duration as i64;
                 cursor += size as i64;
@@ -2327,78 +2431,37 @@ pub(crate) fn harvest_fragment(
     Ok(out)
 }
 
-fn find_avcc_config(
-    stsd: &[u8],
+fn find_avcc_config_in_entry(
+    entry: &[u8],
 ) -> Result<(crate::avc_config::AVCDecoderConfigurationRecord, u16, u16)> {
-    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
-    for entry in iter_boxes(&stsd[body_start.min(stsd.len())..]) {
-        if &entry[4..8] == b"encv" {
-            let child_start = BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR;
-            if child_start <= entry.len()
-                && let Some(avcc) = iter_boxes(&entry[child_start..]).find(|b| &b[4..8] == b"avcC")
-            {
-                let cfg = crate::AVCConfigurationBox::parse_body(&avcc[BOX_HEADER_MIN_SIZE..])?;
-                let (width, height) = read_visual_sample_entry_dims(entry);
-                return Ok((cfg.config, width, height));
-            }
-        }
+    let child_start = BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR;
+    if child_start <= entry.len()
+        && let Some(avcc) = iter_boxes(&entry[child_start..]).find(|b| &b[4..8] == b"avcC")
+    {
+        let cfg = crate::AVCConfigurationBox::parse_body(&avcc[BOX_HEADER_MIN_SIZE..])?;
+        let (width, height) = read_visual_sample_entry_dims(entry);
+        return Ok((cfg.config, width, height));
     }
     Err(Error::UnexpectedBox {
         expected: "avcC inside encv",
     })
 }
 
-fn find_hvcc_config(
-    stsd: &[u8],
+fn find_hvcc_config_in_entry(
+    entry: &[u8],
 ) -> Result<(crate::hevc_config::HEVCDecoderConfigurationRecord, u16, u16)> {
-    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
-    for entry in iter_boxes(&stsd[body_start.min(stsd.len())..]) {
-        if &entry[4..8] == b"encv" {
-            let child_start = BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR;
-            if child_start <= entry.len()
-                && let Some(hvcc) = iter_boxes(&entry[child_start..]).find(|b| &b[4..8] == b"hvcC")
-            {
-                let cfg = crate::hevc_config::HEVCConfigurationBox::parse_body(
-                    &hvcc[BOX_HEADER_MIN_SIZE..],
-                )?;
-                let (width, height) = read_visual_sample_entry_dims(entry);
-                return Ok((cfg.config, width, height));
-            }
-        }
+    let child_start = BOX_HEADER_MIN_SIZE + VISUAL_SAMPLE_ENTRY_HDR;
+    if child_start <= entry.len()
+        && let Some(hvcc) = iter_boxes(&entry[child_start..]).find(|b| &b[4..8] == b"hvcC")
+    {
+        let cfg = crate::hevc_config::HEVCConfigurationBox::parse_body(
+            &hvcc[BOX_HEADER_MIN_SIZE..],
+        )?;
+        let (width, height) = read_visual_sample_entry_dims(entry);
+        return Ok((cfg.config, width, height));
     }
     Err(Error::UnexpectedBox {
         expected: "hvcC inside encv",
-    })
-}
-
-fn find_esds_config(stsd: &[u8]) -> Result<(crate::mp4esds::EsdsBox, u16, u32, u16)> {
-    const AUDIO_SAMPLE_ENTRY_HDR: usize = 28;
-    let body_start = BOX_HEADER_MIN_SIZE + FULL_HDR + STSD_ENTRY_COUNT;
-    for entry in iter_boxes(&stsd[body_start.min(stsd.len())..]) {
-        if &entry[4..8] == b"enca" {
-            let fixed_start = BOX_HEADER_MIN_SIZE;
-            let child_start = fixed_start + AUDIO_SAMPLE_ENTRY_HDR;
-            if child_start > entry.len() {
-                continue;
-            }
-            let channel_count =
-                u16::from_be_bytes([entry[fixed_start + 16], entry[fixed_start + 17]]);
-            let sample_size =
-                u16::from_be_bytes([entry[fixed_start + 18], entry[fixed_start + 19]]);
-            let sample_rate = u32::from_be_bytes([
-                entry[fixed_start + 24],
-                entry[fixed_start + 25],
-                entry[fixed_start + 26],
-                entry[fixed_start + 27],
-            ]) >> 16;
-            if let Some(esds) = iter_boxes(&entry[child_start..]).find(|b| &b[4..8] == b"esds") {
-                let cfg = crate::mp4esds::EsdsBox::parse_body(&esds[BOX_HEADER_MIN_SIZE..])?;
-                return Ok((cfg, channel_count, sample_rate, sample_size));
-            }
-        }
-    }
-    Err(Error::UnexpectedBox {
-        expected: "esds inside enca",
     })
 }
 
@@ -2410,9 +2473,8 @@ fn parse_audio_entry_params(
     u16,
     alloc::vec::Vec<crate::init_segment::OpaqueBox>,
 )> {
-    const AUDIO_SAMPLE_ENTRY_HDR: usize = 28;
     let fixed_start = BOX_HEADER_MIN_SIZE;
-    let child_start = fixed_start + AUDIO_SAMPLE_ENTRY_HDR;
+    let child_start = audio_entry_child_start(entry);
     if child_start > entry.len() {
         return Err(Error::UnexpectedBox {
             expected: "audio sample entry",
@@ -3128,10 +3190,12 @@ mod fragment_default_chain_tests {
                 SeigGroup {
                     is_protected: false,
                     kid: None,
+                    constant_iv: None,
                 },
                 SeigGroup {
                     is_protected: true,
                     kid: Some(kid3),
+                    constant_iv: None,
                 },
             ],
         });
@@ -3373,5 +3437,185 @@ mod hardening_tests {
         assert_eq!(extra[0].data, vec![0x01, 0x00, 0x0a, 0x16]);
         assert_eq!(extra[1].data, b"nclx\x00\x09\x00\x10\x00\x09\x00");
         assert_eq!(extra[2].data, vec![0xAA; 24]);
+    }
+
+    #[test]
+    fn seig_lookup_skips_preceding_roll_sgpd_and_sbgp_in_stbl_and_traf() {
+        let rotated_kid = [0x77u8; 16];
+        // A preceding `roll` sgpd + `roll` sbgp (common in AAC/HEVC/AV1 streams).
+        let roll_sgpd = full_box(b"sgpd", &[1, 0, 0, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 2, 0, 0, 0, 1, 0xFF, 0xFE]);
+        let roll_sbgp = full_box(b"sbgp", &[0, 0, 0, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1]);
+
+        let mut seig_sgpd_body = vec![1u8, 0, 0, 0];
+        seig_sgpd_body.extend_from_slice(b"seig");
+        seig_sgpd_body.extend_from_slice(&20u32.to_be_bytes());
+        seig_sgpd_body.extend_from_slice(&1u32.to_be_bytes());
+        let mut entry = vec![0u8; 20];
+        entry[2] = 1;
+        entry[3] = 8;
+        entry[4..20].copy_from_slice(&rotated_kid);
+        seig_sgpd_body.extend_from_slice(&entry);
+        let seig_sgpd = full_box(b"sgpd", &seig_sgpd_body);
+
+        let mut seig_sbgp_body = vec![0u8, 0, 0, 0];
+        seig_sbgp_body.extend_from_slice(b"seig");
+        seig_sbgp_body.extend_from_slice(&1u32.to_be_bytes());
+        seig_sbgp_body.extend_from_slice(&2u32.to_be_bytes()); // sample_count = 2
+        seig_sbgp_body.extend_from_slice(&1u32.to_be_bytes()); // group_description_index = 1
+        let seig_sbgp = full_box(b"sbgp", &seig_sbgp_body);
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&roll_sgpd);
+        stbl_body.extend_from_slice(&seig_sgpd);
+        let stbl = full_box(b"stbl", &stbl_body);
+        let stbl_seig = parse_seig_from_stbl(&stbl).expect("must find seig sgpd after roll sgpd");
+        assert_eq!(stbl_seig.groups.len(), 1);
+        assert_eq!(stbl_seig.groups[0].kid, Some(rotated_kid));
+
+        // Same test in traf for both sgpd and sbgp with preceding roll boxes.
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&roll_sgpd);
+        traf_body.extend_from_slice(&roll_sbgp);
+        traf_body.extend_from_slice(&seig_sgpd);
+        traf_body.extend_from_slice(&seig_sbgp);
+        let traf = full_box(b"traf", &traf_body);
+        assert!(find_seig_box(&traf, b"sgpd").is_some());
+        assert!(find_seig_box(&traf, b"sbgp").is_some());
+    }
+
+    #[test]
+    fn seig_cbcs_constant_iv_group_and_default_zero_group_work() {
+        let default_kid = [0x11u8; 16];
+        let rotated_kid = [0x22u8; 16];
+        let default_civ = [0xAAu8; 16];
+        let rotated_civ = [0xBBu8; 16];
+
+        // sgpd with 1 CBCS seig entry carrying per_sample_iv_size=0 + 16-byte constant_IV.
+        let mut desc = vec![0u8; 20 + 1 + 16];
+        desc[1] = (1 << 4) | 9;
+        desc[2] = 1; // is_protected
+        desc[3] = 0; // per_sample_iv_size = 0 (constant IV)
+        desc[4..20].copy_from_slice(&rotated_kid);
+        desc[20] = 16;
+        desc[21..37].copy_from_slice(&rotated_civ);
+
+        let mut sgpd_body = vec![1u8, 0, 0, 0];
+        sgpd_body.extend_from_slice(b"seig");
+        sgpd_body.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        sgpd_body.extend_from_slice(&1u32.to_be_bytes());
+        sgpd_body.extend_from_slice(&desc);
+        let sgpd = full_box(b"sgpd", &sgpd_body);
+
+        // sbgp: sample 0 -> group 0 (track default), sample 1 -> group 1 (rotated KID + rotated constant IV).
+        let mut sbgp_body = vec![0u8, 0, 0, 0];
+        sbgp_body.extend_from_slice(b"seig");
+        sbgp_body.extend_from_slice(&2u32.to_be_bytes());
+        sbgp_body.extend_from_slice(&1u32.to_be_bytes());
+        sbgp_body.extend_from_slice(&0u32.to_be_bytes());
+        sbgp_body.extend_from_slice(&1u32.to_be_bytes());
+        sbgp_body.extend_from_slice(&1u32.to_be_bytes());
+        let sbgp = full_box(b"sbgp", &sbgp_body);
+
+        let mut tfhd_body = vec![0u8, 0, 0, 0];
+        tfhd_body.extend_from_slice(&1u32.to_be_bytes());
+        let tfhd = full_box(b"tfhd", &tfhd_body);
+
+        let mut trun_body = vec![0u8, 0, 0, 0];
+        trun_body.extend_from_slice(&2u32.to_be_bytes());
+        let trun = full_box(b"trun", &trun_body);
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&tfhd);
+        traf_body.extend_from_slice(&trun);
+        traf_body.extend_from_slice(&sgpd);
+        traf_body.extend_from_slice(&sbgp);
+        let moof = full_box(b"moof", &full_box(b"traf", &traf_body));
+
+        let mut tracks = vec![TrackCrypto {
+            track_id: 1,
+            tenc: TrackEncryptionBox {
+                version: 1,
+                default_crypt_byte_block: 1,
+                default_skip_byte_block: 9,
+                default_is_protected: 1,
+                default_per_sample_iv_size: 0,
+                default_kid,
+                default_constant_iv: Some(default_civ.to_vec()),
+            },
+            original_format: *b"av01",
+            scheme: CencScheme::Cbcs,
+            samples: Vec::new(),
+            protected_stsd_indices: vec![1],
+            stsd_tencs: BTreeMap::new(),
+            seig: None,
+        }];
+        harvest_fragment_senc(&moof, &mut tracks, &BTreeMap::new(), None).unwrap();
+        assert_eq!(tracks[0].samples.len(), 2);
+        // Sample 0: group 0 -> encrypted with track default constant IV, no explicit KID override
+        assert!(tracks[0].samples[0].is_encrypted);
+        assert_eq!(tracks[0].samples[0].explicit_kid, None);
+        assert_eq!(tracks[0].samples[0].initialization_vector, default_civ);
+        // Sample 1: group 1 -> encrypted with seig rotated KID + seig rotated constant IV
+        assert!(tracks[0].samples[1].is_encrypted);
+        assert_eq!(tracks[0].samples[1].explicit_kid, Some(rotated_kid));
+        assert_eq!(tracks[0].samples[1].initialization_vector, rotated_civ);
+    }
+
+    #[test]
+    fn patch_zero_kids_from_pssh_patches_second_stsd_tenc_when_primary_kid_nonzero() {
+        let primary_kid = [0x11u8; 16];
+        let pssh_kid = [0x33u8; 16];
+
+        // Build a Widevine v1 PSSH containing pssh_kid.
+        let mut pssh_body = vec![1u8, 0, 0, 0];
+        pssh_body.extend_from_slice(&[
+            0xED, 0xEF, 0x8B, 0xA9, 0x79, 0xD6, 0x4A, 0xCE, 0xA3, 0xC8, 0x27, 0xDC, 0xD5, 0x1D,
+            0x21, 0xED,
+        ]);
+        pssh_body.extend_from_slice(&1u32.to_be_bytes());
+        pssh_body.extend_from_slice(&pssh_kid);
+        pssh_body.extend_from_slice(&0u32.to_be_bytes());
+        let moov = full_box(b"moov", &full_box(b"pssh", &pssh_body));
+
+        let mut stsd_tencs = BTreeMap::new();
+        stsd_tencs.insert(
+            1,
+            TrackEncryptionBox {
+                version: 1,
+                default_crypt_byte_block: 1,
+                default_skip_byte_block: 9,
+                default_is_protected: 1,
+                default_per_sample_iv_size: 0,
+                default_kid: primary_kid,
+                default_constant_iv: Some(vec![0xAA; 16]),
+            },
+        );
+        stsd_tencs.insert(
+            2,
+            TrackEncryptionBox {
+                version: 1,
+                default_crypt_byte_block: 1,
+                default_skip_byte_block: 9,
+                default_is_protected: 1,
+                default_per_sample_iv_size: 0,
+                default_kid: [0u8; 16],
+                default_constant_iv: Some(vec![0xBB; 16]),
+            },
+        );
+        let mut tracks = vec![TrackCrypto {
+            track_id: 1,
+            tenc: stsd_tencs[&1].clone(),
+            original_format: *b"av01",
+            scheme: CencScheme::Cbcs,
+            samples: Vec::new(),
+            protected_stsd_indices: vec![1, 2],
+            stsd_tencs,
+            seig: None,
+        }];
+
+        patch_zero_kids_from_pssh(&moov, &mut tracks);
+        assert_eq!(tracks[0].tenc.default_kid, primary_kid);
+        assert_eq!(tracks[0].stsd_tencs[&1].default_kid, primary_kid);
+        assert_eq!(tracks[0].stsd_tencs[&2].default_kid, pssh_kid);
     }
 }

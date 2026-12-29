@@ -63,6 +63,7 @@ fn ts_sample_aes_decrypt_matches_the_independently_encrypted_source_checksums() 
         format: Some(cli::FormatArg::Progressive),
         tracks: Vec::new(),
         keys: vec![format!("{IV}:{KEY}")],
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,

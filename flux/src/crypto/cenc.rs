@@ -6,6 +6,12 @@ use bitforge::{Parse, Serialize};
 
 const BOX_HDR: usize = 8;
 const FULL_HDR: usize = 4;
+const UUID_BOX_HDR: usize = BOX_HDR + 16;
+
+/// Microsoft PIFF TrackEncryptionBox UUID (`8974dbce-7be7-4c51-84f9-7148f9882554`).
+pub const PIFF_TRACK_ENCRYPTION_UUID: [u8; 16] = [
+    0x89, 0x74, 0xdb, 0xce, 0x7b, 0xe7, 0x4c, 0x51, 0x84, 0xf9, 0x71, 0x48, 0xf9, 0x88, 0x25, 0x54,
+];
 
 pub use bitforge::cenc::CencScheme;
 
@@ -95,6 +101,36 @@ impl TrackEncryptionBox {
         let version = bytes[8];
         let _flags = u32::from_be_bytes([0, bytes[9], bytes[10], bytes[11]]);
         Self::parse_body(&bytes[BOX_HDR + FULL_HDR..], version)
+    }
+
+    /// Parse a Microsoft PIFF TrackEncryptionBox (`uuid` box with
+    /// [`PIFF_TRACK_ENCRYPTION_UUID`]): 24-byte UUID header + 4-byte FullBox
+    /// version/flags + 24-bit big-endian `AlgorithmID` + 8-bit `IV_size` +
+    /// 16-byte `KID`.
+    pub fn parse_piff_uuid_box(bytes: &[u8]) -> Result<Self> {
+        let need = UUID_BOX_HDR + FULL_HDR + 3 + 1 + 16;
+        if bytes.len() < need {
+            return Err(Error::BufferTooShort {
+                need,
+                have: bytes.len(),
+                what: "PIFF TrackEncryptionBox",
+            });
+        }
+        let version = bytes[UUID_BOX_HDR];
+        let body = &bytes[UUID_BOX_HDR + FULL_HDR..];
+        let alg_id = u32::from_be_bytes([0, body[0], body[1], body[2]]);
+        let iv_size = body[3];
+        let mut kid = [0u8; 16];
+        kid.copy_from_slice(&body[4..20]);
+        Ok(Self {
+            version,
+            default_crypt_byte_block: 0,
+            default_skip_byte_block: 0,
+            default_is_protected: if alg_id == 0 { 0 } else { 1 },
+            default_per_sample_iv_size: iv_size,
+            default_kid: kid,
+            default_constant_iv: None,
+        })
     }
 }
 
@@ -929,6 +965,13 @@ impl<'a> Parse<'a> for SchemeInformationBox {
             let boxtype = [body[off + 4], body[off + 5], body[off + 6], body[off + 7]];
             if &boxtype == b"tenc" {
                 tenc = Some(TrackEncryptionBox::parse_box(&body[off..end])?);
+            } else if &boxtype == b"uuid"
+                && end.saturating_sub(off) >= UUID_BOX_HDR
+                && body[off + 8..off + UUID_BOX_HDR] == PIFF_TRACK_ENCRYPTION_UUID
+            {
+                if tenc.is_none() {
+                    tenc = Some(TrackEncryptionBox::parse_piff_uuid_box(&body[off..end])?);
+                }
             } else {
                 extra_boxes.push(crate::init_segment::OpaqueBox {
                     box_type: boxtype,
@@ -1295,5 +1338,31 @@ mod hardening_tests {
         body.extend_from_slice(&u32::MAX.to_be_bytes());
         body.extend_from_slice(&[0u8; 8]);
         assert!(ProtectionSystemSpecificHeaderBox::parse_body(&body, 1).is_err());
+    }
+
+    #[test]
+    fn schi_parses_piff_track_encryption_uuid_box() {
+        let kid = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
+            0xfe, 0x0f,
+        ];
+        let mut piff_body = Vec::new();
+        piff_body.extend_from_slice(&PIFF_TRACK_ENCRYPTION_UUID);
+        piff_body.extend_from_slice(&[0u8, 0, 0, 0]); // FullBox version=0, flags=0
+        piff_body.extend_from_slice(&[0x00, 0x00, 0x01]); // AlgorithmID = 1 (AES-CTR)
+        piff_body.push(8); // IV_size = 8
+        piff_body.extend_from_slice(&kid);
+
+        let piff_uuid = bx(b"uuid", &piff_body);
+        let schi = bx(b"schi", &piff_uuid);
+        let parsed = SchemeInformationBox::parse(&schi).expect("PIFF uuid tenc must parse");
+        let tenc = parsed.tenc.expect("tenc must be populated from PIFF uuid");
+        assert_eq!(tenc.default_is_protected, 1);
+        assert_eq!(tenc.default_per_sample_iv_size, 8);
+        assert_eq!(tenc.default_kid, kid);
+        assert!(tenc.default_constant_iv.is_none());
+
+        // Truncated PIFF TrackEncryptionBox must return an error, not panic.
+        assert!(TrackEncryptionBox::parse_piff_uuid_box(&piff_uuid[..40]).is_err());
     }
 }

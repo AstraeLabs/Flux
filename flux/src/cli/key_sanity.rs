@@ -960,6 +960,87 @@ pub(crate) fn check_samples_sourced(
     .map(|ok| ok.map(|()| CheckSource::Ffmpeg))
 }
 
+fn check_vp8_keyframe(sample: &[u8]) -> Result<Option<()>, String> {
+    if sample.len() < 10 {
+        return Err(format!("VP8 frame too short ({} bytes)", sample.len()));
+    }
+    // RFC 6386 §9.1: bit 0 == 0 marks a keyframe; bytes 3..6 are the 24-bit start code 9D 01 2A.
+    if sample[0] & 0x01 != 0 {
+        return Err("VP8 first encrypted frame is not a keyframe (frame_type != 0)".into());
+    }
+    if sample[3..6] != [0x9D, 0x01, 0x2A] {
+        return Err(format!(
+            "VP8 keyframe start code mismatch ({:02x} {:02x} {:02x}, expected 9d 01 2a)",
+            sample[3], sample[4], sample[5]
+        ));
+    }
+    let width = u16::from_le_bytes([sample[6], sample[7]]) & 0x3FFF;
+    let height = u16::from_le_bytes([sample[8], sample[9]]) & 0x3FFF;
+    if width == 0 || height == 0 {
+        return Err(format!("VP8 keyframe has zero dimensions ({width}x{height})"));
+    }
+    Ok(Some(()))
+}
+
+/// Native wrong-key sanity check for freshly decrypted WebM/Matroska frames.
+pub(crate) fn check_webm_samples(
+    codec_id: &str,
+    codec_private: &[u8],
+    default_duration_ns: Option<u64>,
+    frames: &[Vec<u8>],
+) -> Result<Option<CheckSource>, String> {
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let native = |r: Result<Option<()>, String>| r.map(|ok| ok.map(|()| CheckSource::Native));
+    match codec_id {
+        "V_VP8" => native(check_vp8_keyframe(refs[0])),
+        "V_VP9" => {
+            if refs[0].is_empty() {
+                return Ok(None);
+            }
+            vp9::check_vp9_keyframe(refs[0])
+                .map(|()| Some(CheckSource::Native))
+                .map_err(|e| format!("VP9 keyframe check failed: {e}"))
+        }
+        "V_AV1" => {
+            if refs[0].is_empty() {
+                return Ok(None);
+            }
+            // WebM V_AV1 CodecPrivate carries the av1C payload (4-byte header + configOBUs).
+            let config_obus = if codec_private.len() >= 4 {
+                &codec_private[4..]
+            } else {
+                &[]
+            };
+            match av1::check_av1_keyframe(config_obus, refs[0]) {
+                av1::Verdict::Valid { .. } => Ok(Some(CheckSource::Native)),
+                av1::Verdict::Invalid { reason, tile } => {
+                    Err(format!("AV1 keyframe check failed: {reason} @tile{tile}"))
+                }
+                av1::Verdict::Unsupported(_) => Ok(None),
+            }
+        }
+        "A_OPUS" => {
+            let durations: Vec<u32> = match default_duration_ns.filter(|&ns| ns > 0) {
+                Some(ns) => {
+                    let ticks = ((u128::from(ns) * 48 + 500_000) / 1_000_000) as u32;
+                    vec![ticks; refs.len()]
+                }
+                None => Vec::new(),
+            };
+            native(check_opus_toc(&refs, &durations, false))
+        }
+        "A_FLAC" => native(check_flac_crc(&refs)),
+        "A_AC3" | "A_EAC3" => native(check_ac3_syncword(&refs)),
+        "A_DTS" => native(check_dts_sync(&refs)),
+        "A_TRUEHD" => native(check_truehd_hdr(&refs)),
+        "A_MPEG/L2" | "A_MPEG/L3" => native(check_mp3_hdr(&refs)),
+        _ => Ok(None),
+    }
+}
+
 /// Pick up to `wanted` encrypted sample indices for probing a fragment, starting at the first
 /// encrypted sync sample (falling back to the first encrypted sample if none is marked sync).
 /// Returns `(indices, last_is_frag_end)`.

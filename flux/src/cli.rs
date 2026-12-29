@@ -226,11 +226,24 @@ pub struct Args {
     #[arg(long = "extract-text", help_heading = "Inspect")]
     pub extract_text: bool,
 
-    /// Content key for a protected track (repeatable; the same KID may be given multiple
-    /// times to handle same-KID key rotation, selecting the working key per fragment)
+    /// Content key for a protected track: `<KID>:<KEY>` (32 hex chars, optional
+    /// `0x` prefix or UUID hyphens) or `<TRACK_ID>:<KEY>` (numeric track ID).
+    /// Repeatable; multiple keys for one KID/track enable same-KID key rotation.
     #[cfg(feature = "cenc")]
-    #[arg(long = "key", value_name = "KID:KEY", help_heading = "CENC decrypt")]
+    #[arg(
+        long = "key",
+        value_name = "KID_OR_TRACK:KEY",
+        help_heading = "CENC decrypt"
+    )]
     pub keys: Vec<String>,
+
+    /// Read `--key` specs from a text file (one `KID:KEY` / `TRACK_ID:KEY` per
+    /// line, `#` comments ignored) or JSON (`{"key_id","key"}`, `{"IV","Key"}`,
+    /// `{"keys":[...]}` or array of objects/strings). Avoids exposing keys in
+    /// the process list.
+    #[cfg(feature = "cenc")]
+    #[arg(long = "key-file", value_name = "PATH", help_heading = "CENC decrypt")]
+    pub key_file: Option<PathBuf>,
 
     /// Decrypt a bare fragment against this init segment's moov
     #[cfg(feature = "cenc")]
@@ -296,19 +309,18 @@ pub struct Args {
     #[cfg(feature = "sample-aes")]
     #[arg(
         long = "aes128",
-        requires = "keys",
         help_heading = "Raw HLS decrypt (bypasses CENC)"
     )]
     pub aes128: bool,
 
-    /// HLS SAMPLE-AES decrypt for MPEG-TS (H.264/AAC) and packed audio
-    /// (ID3v2 + ADTS AAC); also auto-detects the experimental BBTS .ts
-    /// scheme with its own in-stream IV. Pair with --key <IV_or_KID>:<KEY>
+    /// HLS SAMPLE-AES decrypt for MPEG-TS (H.264/HEVC/AAC/AC-3/E-AC-3) and
+    /// packed audio (ID3v2 + ADTS AAC / AC-3 / E-AC-3); also auto-detects the
+    /// experimental BBTS .ts scheme with its own in-stream IV. Pair with
+    /// --key <IV_or_KID>:<KEY> or --key-file <PATH>
     #[cfg(feature = "sample-aes")]
     #[arg(
         long = "sample-aes-ts",
         visible_alias = "sample-aes",
-        requires = "keys",
         help_heading = "Raw HLS decrypt (bypasses CENC)"
     )]
     pub sample_aes_ts: bool,
@@ -487,7 +499,6 @@ fn package(media: &Media, opts: &Opts) -> CliResult<Output> {
 #[cfg(feature = "cenc")]
 #[derive(Default)]
 struct RuntimeConfig {
-    skip_key_sanity_check: bool,
     writer_buf_kb: Option<usize>,
     parallel_decrypt_min_kb: Option<usize>,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -499,14 +510,19 @@ struct RuntimeConfig {
 static RUNTIME_CONFIG: std::sync::OnceLock<RuntimeConfig> = std::sync::OnceLock::new();
 
 #[cfg(feature = "cenc")]
+std::thread_local! {
+    static SKIP_KEY_SANITY_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "cenc")]
 fn runtime_config() -> &'static RuntimeConfig {
     RUNTIME_CONFIG.get_or_init(RuntimeConfig::default)
 }
 
 #[cfg(feature = "cenc")]
 fn init_runtime_config(args: &Args) {
+    SKIP_KEY_SANITY_CHECK.with(|c| c.set(args.skip_key_sanity_check));
     let _ = RUNTIME_CONFIG.set(RuntimeConfig {
-        skip_key_sanity_check: args.skip_key_sanity_check,
         writer_buf_kb: args.writer_buf_kb.map(|v| v as usize),
         parallel_decrypt_min_kb: args.parallel_decrypt_min_kb.map(|v| v as usize),
         io_depth: args.io_depth.map(|v| v as usize),
@@ -602,7 +618,7 @@ fn chunk_key<'k>(
 
 #[cfg(feature = "cenc")]
 fn key_sanity_check_enabled() -> bool {
-    !runtime_config().skip_key_sanity_check
+    !SKIP_KEY_SANITY_CHECK.with(std::cell::Cell::get)
 }
 
 fn writer_buf_capacity() -> usize {
@@ -763,6 +779,8 @@ struct DaemonJob {
     #[serde(default)]
     keys: Vec<String>,
     #[serde(default)]
+    key_file: Option<String>,
+    #[serde(default)]
     fragments_info: Option<String>,
     #[serde(default)]
     scan: Option<String>,
@@ -771,7 +789,19 @@ struct DaemonJob {
     #[serde(default)]
     key_sanity: bool,
     #[serde(default)]
+    skip_key_sanity_check: bool,
+    #[serde(default)]
     tfdt_base: Option<u64>,
+    #[serde(default)]
+    chunks: Option<String>,
+    #[serde(default)]
+    in_place: bool,
+    #[serde(default)]
+    tfdt_rebase: bool,
+    #[serde(default)]
+    aes128: bool,
+    #[serde(default, alias = "sample_aes_ts")]
+    sample_aes: bool,
 }
 
 #[cfg(all(feature = "cli", feature = "cenc"))]
@@ -903,69 +933,116 @@ pub fn run_daemon() -> std::process::ExitCode {
                     }
                 } else {
                     let t0 = std::time::Instant::now();
-                    match (job.input, job.output) {
-                        (Some(input), Some(output)) => {
-                            let args = Args {
-                                help: None,
-                                version: None,
-                                in_positional: None,
-                                input: Some(PathBuf::from(&input)),
-                                output: Some(PathBuf::from(&output)),
-                                dump: false,
-                                json: false,
-                                extract_text: false,
-                                format: Some(FormatArg::Progressive),
-                                tracks: Vec::new(),
-                                keys: job.keys,
-                                fragments_info: job.fragments_info.as_ref().map(PathBuf::from),
-                                ffmpeg_path: job.ffmpeg_path.as_ref().map(PathBuf::from),
-                                key_sanity_check: job.key_sanity,
-                                skip_key_sanity_check: false,
-                                writer_buf_kb: None,
-                                parallel_decrypt_min_kb: None,
-                                io_depth: None,
-                                no_profile: false,
-                                chunks: None,
-                                in_place: false,
-                                tfdt_rebase: false,
-                                tfdt_base: job.tfdt_base,
-                                daemon: false,
-                                #[cfg(feature = "sample-aes")]
-                                aes128: false,
-                                #[cfg(feature = "sample-aes")]
-                                sample_aes_ts: false,
-                            };
-                            match catch_unwind(AssertUnwindSafe(|| run(args))) {
-                                Ok(Ok(_)) => DaemonResult {
-                                    ok: true,
-                                    error: None,
-                                    elapsed_ms: Some(t0.elapsed().as_millis() as u64),
-                                    tracks: None,
-                                    scan_cut: None,
-                                },
-                                Ok(Err(e)) => DaemonResult {
-                                    ok: false,
-                                    error: Some(e.to_string()),
-                                    elapsed_ms: Some(t0.elapsed().as_millis() as u64),
-                                    tracks: None,
-                                    scan_cut: None,
-                                },
-                                Err(_) => DaemonResult {
-                                    ok: false,
-                                    error: Some("panic during decrypt (job aborted)".to_string()),
-                                    elapsed_ms: None,
-                                    tracks: None,
-                                    scan_cut: None,
-                                },
-                            }
+                    let valid_paths = if job.in_place {
+                        job.input.is_some() || job.chunks.is_some()
+                    } else if job.chunks.is_some() {
+                        job.output.is_some()
+                    } else {
+                        job.input.is_some() && job.output.is_some()
+                    };
+                    #[cfg(not(feature = "sample-aes"))]
+                    let sample_aes_unsupported = job.aes128 || job.sample_aes;
+                    #[cfg(feature = "sample-aes")]
+                    let sample_aes_unsupported = false;
+
+                    if sample_aes_unsupported {
+                        let mut keys = job.keys;
+                        for k in keys.iter_mut() {
+                            wipe_string(k);
                         }
-                        _ => DaemonResult {
+                        DaemonResult {
                             ok: false,
-                            error: Some("decrypt job needs input and output".to_string()),
+                            error: Some(
+                                "aes128 / sample_aes jobs require building with `--features sample-aes`"
+                                    .to_string(),
+                            ),
                             elapsed_ms: Some(t0.elapsed().as_millis() as u64),
                             tracks: None,
                             scan_cut: None,
-                        },
+                        }
+                    } else if !valid_paths {
+                        let mut keys = job.keys;
+                        for k in keys.iter_mut() {
+                            wipe_string(k);
+                        }
+                        DaemonResult {
+                            ok: false,
+                            error: Some(if job.in_place {
+                                "in_place job needs input or chunks".to_string()
+                            } else if job.chunks.is_some() {
+                                "chunks job needs output or in_place".to_string()
+                            } else {
+                                "decrypt job needs input and output".to_string()
+                            }),
+                            elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+                            tracks: None,
+                            scan_cut: None,
+                        }
+                    } else {
+                        let format = if job.in_place
+                            || job.chunks.is_some()
+                            || job.aes128
+                            || job.sample_aes
+                            || job.output.as_deref() == Some("-")
+                        {
+                            None
+                        } else {
+                            Some(FormatArg::Progressive)
+                        };
+                        let args = Args {
+                            help: None,
+                            version: None,
+                            in_positional: None,
+                            input: job.input.as_ref().map(PathBuf::from),
+                            output: job.output.as_ref().map(PathBuf::from),
+                            dump: false,
+                            json: false,
+                            extract_text: false,
+                            format,
+                            tracks: Vec::new(),
+                            keys: job.keys,
+                            key_file: job.key_file.as_ref().map(PathBuf::from),
+                            fragments_info: job.fragments_info.as_ref().map(PathBuf::from),
+                            ffmpeg_path: job.ffmpeg_path.as_ref().map(PathBuf::from),
+                            key_sanity_check: job.key_sanity,
+                            skip_key_sanity_check: job.skip_key_sanity_check,
+                            writer_buf_kb: None,
+                            parallel_decrypt_min_kb: None,
+                            io_depth: None,
+                            no_profile: false,
+                            chunks: job.chunks.as_ref().map(PathBuf::from),
+                            in_place: job.in_place,
+                            tfdt_rebase: job.tfdt_rebase,
+                            tfdt_base: job.tfdt_base,
+                            daemon: false,
+                            #[cfg(feature = "sample-aes")]
+                            aes128: job.aes128,
+                            #[cfg(feature = "sample-aes")]
+                            sample_aes_ts: job.sample_aes,
+                        };
+                        match catch_unwind(AssertUnwindSafe(|| run(args))) {
+                            Ok(Ok(_)) => DaemonResult {
+                                ok: true,
+                                error: None,
+                                elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+                                tracks: None,
+                                scan_cut: None,
+                            },
+                            Ok(Err(e)) => DaemonResult {
+                                ok: false,
+                                error: Some(e.to_string()),
+                                elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+                                tracks: None,
+                                scan_cut: None,
+                            },
+                            Err(_) => DaemonResult {
+                                ok: false,
+                                error: Some("panic during decrypt (job aborted)".to_string()),
+                                elapsed_ms: None,
+                                tracks: None,
+                                scan_cut: None,
+                            },
+                        }
                     }
                 }
             }
@@ -1040,6 +1117,17 @@ pub fn run(args: Args) -> CliResult<(Container, OutputFormat)> {
     #[cfg(feature = "cenc")]
     {
         let mut args = args;
+        if let Some(ref kf) = args.key_file {
+            match load_key_file(kf) {
+                Ok(loaded) => args.keys.extend(loaded),
+                Err(e) => {
+                    for k in args.keys.iter_mut() {
+                        wipe_string(k);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let result = run_guarded(&args);
         for k in args.keys.iter_mut() {
             wipe_string(k);
@@ -1179,12 +1267,19 @@ fn run_impl(args: &Args, output: Option<&Path>) -> CliResult<(Container, OutputF
 
         #[cfg(feature = "sample-aes")]
         if args.sample_aes_ts {
-            let spec = args.keys.first().ok_or_else(|| {
-                CliError::Flux(crate::Error::InvalidInput(
+            if args.keys.is_empty() {
+                return Err(CliError::Flux(crate::Error::InvalidInput(
                     "--sample-aes-ts requires a --key <IV_or_KID>:<KEY> value",
-                ))
-            })?;
-            let (iv_or_kid, key) = parse_key(spec)?;
+                )));
+            }
+            let key_ivs: Vec<([u8; 16], [u8; 16])> = args
+                .keys
+                .iter()
+                .map(|spec| {
+                    let (iv_or_kid, key) = parse_key(spec)?;
+                    Ok((key, iv_or_kid))
+                })
+                .collect::<CliResult<_>>()?;
             let input = fs::read(&in_path)?;
 
             if crate::ts_bbts_decrypt::looks_like_bbts(&input) {
@@ -1194,12 +1289,12 @@ fn run_impl(args: &Args, output: Option<&Path>) -> CliResult<(Container, OutputF
                      never been verified against real BBTS-protected content, only against a \
                      synthetic, self-built test asset. Treat its output as unverified."
                 );
-                let decrypted = crate::ts_bbts_decrypt::decrypt_ts_bbts(&input, &key)?;
+                let decrypted = crate::ts_bbts_decrypt::decrypt_ts_bbts(&input, &key_ivs[0].0)?;
                 fs::write(output, &decrypted)?;
                 return Ok((Container::Raw, OutputFormat::TsSampleAes));
             }
 
-            let decrypted = crate::ts_sample_aes::decrypt_ts_sample_aes(&input, &key, &iv_or_kid)?;
+            let decrypted = crate::ts_sample_aes::decrypt_ts_sample_aes_multi(&input, &key_ivs)?;
             fs::write(output, &decrypted)?;
             return Ok((Container::Raw, OutputFormat::TsSampleAes));
         }
@@ -1552,9 +1647,12 @@ fn input_has_fps_marker(in_path: &Path) -> CliResult<bool> {
     let Ok(top_level) = scan_top_level_boxes(&mut file) else {
         return Ok(false);
     };
+    let mut found_4snf = false;
+    let mut moov_bytes: Option<Vec<u8>> = None;
     for b in &top_level {
         if &b.box_type == b"4snf" {
-            return Ok(true);
+            found_4snf = true;
+            continue;
         }
         const CONTAINER_TYPES: [[u8; 4]; 9] = [
             *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"mvex", *b"edts", *b"udta",
@@ -1566,14 +1664,28 @@ fn input_has_fps_marker(in_path: &Path) -> CliResult<bool> {
         let Ok(buf) = read_region(&mut file, b.offset, b.size) else {
             continue;
         };
-        if buf.len() < BOX_FOURCC_OFFSET + 4 {
-            continue;
+        if buf.len() >= BOX_FOURCC_OFFSET + 4
+            && box_tree_contains(&buf[BOX_FOURCC_OFFSET + 4..], b"4snf")
+        {
+            found_4snf = true;
         }
-        if box_tree_contains(&buf[BOX_FOURCC_OFFSET + 4..], b"4snf") {
-            return Ok(true);
+        if &b.box_type == b"moov" {
+            moov_bytes = Some(buf);
         }
     }
-    Ok(false)
+    if !found_4snf {
+        return Ok(false);
+    }
+    // FairPlay / CENC MP4s sometimes rename `sinf` to `4snf` while still carrying a
+    // standard `frma` + supported `schm` (cenc/cbcs/cbc2/...) + `schi`/`tenc`. Allow
+    // those through to the CENC decryptor, and keep refusing opaque/non-CENC `4snf`.
+    if let Some(moov) = moov_bytes
+        && let Ok(tracks) = crate::cenc_decrypt::harvest_moov_crypto(&moov)
+        && tracks.iter().any(|t| t.tenc.default_is_protected != 0)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "cenc")]
@@ -1611,12 +1723,32 @@ fn box_tree_contains(data: &[u8], target: &[u8; 4]) -> bool {
                 *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"mvex", *b"edts", *b"udta",
                 *b"moof",
             ];
-            if CONTAINER_TYPES.iter().any(|t| header.box_type.is(t))
-                && scan(
-                    &data[offset + hdr_len..offset + box_size],
-                    target,
-                    depth + 1,
-                )
+            let child_skip = if CONTAINER_TYPES.iter().any(|t| header.box_type.is(t)) {
+                Some(hdr_len)
+            } else if header.box_type.is(b"stsd") {
+                Some(hdr_len + 8)
+            } else if header.box_type.is(b"encv") {
+                Some(hdr_len + 78)
+            } else if header.box_type.is(b"enca") {
+                let ver = data
+                    .get(offset + hdr_len + 8..offset + hdr_len + 10)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                    .unwrap_or(0);
+                let fixed = match ver {
+                    0 => 28,
+                    1 => 44,
+                    2 => 64,
+                    _ => 28,
+                };
+                Some(hdr_len + fixed)
+            } else if header.box_type.is(b"encs") || header.box_type.is(b"enct") {
+                Some(hdr_len + 8)
+            } else {
+                None
+            };
+            if let Some(skip) = child_skip
+                && skip < box_size
+                && scan(&data[offset + skip..offset + box_size], target, depth + 1)
             {
                 return true;
             }
@@ -1981,6 +2113,7 @@ fn stream_decrypt_to_progressive_mp4(
         .iter()
         .map(|s| {
             let mut spec = TrackSpec::new(s.track_id, s.timescale, s.codec_config.clone());
+            spec.extra_configs = s.extra_configs.clone();
             spec.edit_list = s.edit_list.clone();
             Track::new(spec, Vec::new())
         })
@@ -2139,15 +2272,33 @@ fn stream_decrypt_to_progressive_mp4(
         track.spec.timescale = new_timescale;
     }
 
-    let mut track_chunks: Vec<Vec<(u64, u32)>> = alloc_vec_of_empty(target_track_ids.len());
+    let mut track_chunks: Vec<Vec<(u64, u32, u32)>> = alloc_vec_of_empty(target_track_ids.len());
     let mut __running_offset: u64 = 0;
     for &(track_idx, start, count) in &chunk_plan {
-        let chunk_size: u64 = track_layout[track_idx][start..start + count]
-            .iter()
-            .map(|l| l.size as u64)
-            .sum();
-        track_chunks[track_idx].push((__running_offset, count as u32));
-        __running_offset += chunk_size;
+        let max_sdi = (1 + tracks[track_idx].spec.extra_configs.len()) as u32;
+        let layouts = &track_layout[track_idx][start..start + count];
+        let mut sub_start = 0usize;
+        while sub_start < layouts.len() {
+            let raw_sdi = layouts[sub_start].sample_description_index;
+            let sdi = if raw_sdi >= 1 && raw_sdi <= max_sdi {
+                raw_sdi
+            } else {
+                1
+            };
+            let mut sub_len = 1usize;
+            while sub_start + sub_len < layouts.len()
+                && layouts[sub_start + sub_len].sample_description_index == raw_sdi
+            {
+                sub_len += 1;
+            }
+            let sub_size: u64 = layouts[sub_start..sub_start + sub_len]
+                .iter()
+                .map(|l| l.size as u64)
+                .sum();
+            track_chunks[track_idx].push((__running_offset, sub_len as u32, sdi));
+            __running_offset += sub_size;
+            sub_start += sub_len;
+        }
     }
 
     let header = ProgressiveMux::new(true).open_streaming_interleaved(
@@ -2566,6 +2717,7 @@ fn stream_decrypt_progressive_to_progressive_mp4(
         .iter()
         .map(|s| {
             let mut spec = TrackSpec::new(s.track_id, s.timescale, s.codec_config.clone());
+            spec.extra_configs = s.extra_configs.clone();
             spec.edit_list = s.edit_list.clone();
             Track::new(spec, Vec::new())
         })
@@ -3179,11 +3331,31 @@ fn try_decrypt_webm(
     }
 
     let input = fs::read(in_path)?;
-    let key_pairs = keys
-        .iter()
-        .map(|s| parse_key(s))
-        .collect::<CliResult<Vec<_>>>()?;
-    let output = crate::webm_decrypt::decrypt_webm(&input, &key_pairs)?;
+    let mut kid_keys: Vec<([u8; 16], [u8; 16])> = Vec::new();
+    let mut track_keys: Vec<(u64, [u8; 16])> = Vec::new();
+    for s in keys {
+        match parse_key_spec(s)? {
+            ParsedKeySpec::Kid(kid, key) => kid_keys.push((kid, key)),
+            ParsedKeySpec::Track(track_id, key) => track_keys.push((u64::from(track_id), key)),
+        }
+    }
+    let (output, probes) =
+        crate::webm_decrypt::decrypt_webm_with_track_keys(&input, &kid_keys, &track_keys)?;
+    if key_sanity_check_enabled() {
+        for probe in &probes {
+            if let Err(reason) = key_sanity::check_webm_samples(
+                &probe.codec_id,
+                &probe.codec_private,
+                probe.default_duration_ns,
+                &probe.frames,
+            ) {
+                return Err(CliError::KeySanityCheckFailed {
+                    track_id: probe.track_number as u32,
+                    detail: format!("webm ({}): {reason}", probe.codec_id),
+                });
+            }
+        }
+    }
     fs::write(out_path, &output)?;
     Ok(Some((Container::Webm, OutputFormat::WebmDecrypt)))
 }
@@ -3193,26 +3365,59 @@ fn alloc_vec_of_empty<T>(n: usize) -> Vec<Vec<T>> {
     (0..n).map(|_| Vec::new()).collect()
 }
 
-/// Parse every `--key KID:KEY` into a [`KeyMap`](crate::cenc_decrypt::KeyMap). Several
-/// different keys for one KID mean same-KID key rotation: the wrong-key checks pick each
+#[cfg(feature = "cenc")]
+enum ParsedKeySpec {
+    Kid([u8; 16], [u8; 16]),
+    Track(u32, [u8; 16]),
+}
+
+/// Parse every `--key <KID>:<KEY>` or `--key <TRACK_ID>:<KEY>` into a
+/// [`KeyMap`](crate::cenc_decrypt::KeyMap). Several different keys for one KID
+/// or track mean same-KID key rotation: the wrong-key checks pick each
 /// fragment's key, so they cannot be switched off then.
 #[cfg(feature = "cenc")]
 fn build_key_map(keys: &[String]) -> CliResult<crate::cenc_decrypt::KeyMap> {
     let mut key_map = crate::cenc_decrypt::KeyMap::new();
     for spec in keys {
-        let (kid, key) = parse_key(spec)?;
-        key_map.add(kid, key);
+        match parse_key_spec(spec)? {
+            ParsedKeySpec::Kid(kid, key) => key_map.add(kid, key),
+            ParsedKeySpec::Track(track_id, key) => key_map.add_track_key(track_id, key),
+        }
     }
     if key_map.any_multiple_keys() && !key_sanity_check_enabled() {
         return Err(invalid(
-            "--skip-key-sanity-check cannot be used when one KID has several --key values: the \
-             checks are what picks each fragment's key",
+            "--skip-key-sanity-check cannot be used when one KID or track has several --key \
+             values: the checks are what picks each fragment's key",
         ));
     }
     Ok(key_map)
 }
 
 #[cfg(feature = "cenc")]
+fn parse_key_spec(spec: &str) -> CliResult<ParsedKeySpec> {
+    // Errors carry only a fixed reason, never any part of `spec`.
+    let (lhs, key_hex) = spec
+        .split_once(':')
+        .ok_or_else(|| CliError::BadKey("missing ':' separator".to_string()))?;
+    let key = parse_hex16(key_hex)
+        .ok_or_else(|| CliError::BadKey("key must be 32 hex chars".to_string()))?;
+    let lhs_trimmed = lhs.trim();
+    if let Some(kid) = parse_hex16(lhs_trimmed) {
+        return Ok(ParsedKeySpec::Kid(kid, key));
+    }
+    if !lhs_trimmed.is_empty() && lhs_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(track_id) = lhs_trimmed.parse::<u32>()
+            && track_id > 0
+        {
+            return Ok(ParsedKeySpec::Track(track_id, key));
+        }
+    }
+    Err(CliError::BadKey(
+        "KID must be 32 hex chars (or UUID) or a positive numeric track ID".to_string(),
+    ))
+}
+
+#[cfg(all(feature = "cenc", any(test, feature = "sample-aes")))]
 fn parse_key(spec: &str) -> CliResult<([u8; 16], [u8; 16])> {
     // Errors carry only a fixed reason, never any part of `spec`.
     let (kid_hex, key_hex) = spec
@@ -3235,15 +3440,140 @@ fn parse_hex16(s: &str) -> Option<[u8; 16]> {
             _ => None,
         }
     }
-    let b = s.trim().as_bytes();
-    if b.len() != 32 {
-        return None;
+    let mut trimmed = s.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        trimmed = rest;
     }
+    let b = trimmed.as_bytes();
+    let hex_bytes: [u8; 32] = if b.len() == 32 {
+        b.try_into().ok()?
+    } else if b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+    {
+        let mut compact = [0u8; 32];
+        compact[0..8].copy_from_slice(&b[0..8]);
+        compact[8..12].copy_from_slice(&b[9..13]);
+        compact[12..16].copy_from_slice(&b[14..18]);
+        compact[16..20].copy_from_slice(&b[19..23]);
+        compact[20..32].copy_from_slice(&b[24..36]);
+        compact
+    } else {
+        return None;
+    };
     let mut out = [0u8; 16];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = (nibble(b[i * 2])? << 4) | nibble(b[i * 2 + 1])?;
+        *byte = (nibble(hex_bytes[i * 2])? << 4) | nibble(hex_bytes[i * 2 + 1])?;
     }
     Some(out)
+}
+
+#[cfg(feature = "cenc")]
+fn extract_json_key_entry(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let find_ci = |names: &[&str]| -> Option<&serde_json::Value> {
+        for wanted in names {
+            if let Some((_, v)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(wanted)) {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let key = find_ci(&["key"])?.as_str()?.trim();
+    if let Some(kid) =
+        find_ci(&["kid", "key_id", "keyid", "iv", "key_iv"]).and_then(|v| v.as_str())
+    {
+        return Some(format!("{}:{key}", kid.trim()));
+    }
+    if let Some(tid) = find_ci(&["track_id", "track", "trackid"]) {
+        if let Some(n) = tid.as_u64() {
+            return Some(format!("{n}:{key}"));
+        }
+        if let Some(s) = tid.as_str() {
+            return Some(format!("{}:{key}", s.trim()));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "cenc")]
+fn load_key_file(path: &Path) -> CliResult<Vec<String>> {
+    let raw = fs::read_to_string(path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::BadKey("key file is empty".to_string()));
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|_| CliError::BadKey("invalid JSON in --key-file".to_string()))?;
+        let mut out = Vec::new();
+        let mut push_item = |item: &serde_json::Value| -> CliResult<()> {
+            match item {
+                serde_json::Value::String(s) => out.push(s.trim().to_string()),
+                serde_json::Value::Object(m) => {
+                    if let Some(spec) = extract_json_key_entry(m) {
+                        out.push(spec);
+                    } else {
+                        return Err(CliError::BadKey(
+                            "JSON key entry missing kid/key_id/iv/track_id or key".to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(CliError::BadKey(
+                        "unexpected JSON element in --key-file".to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        match &val {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    push_item(item)?;
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Array(arr)) = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("keys"))
+                    .map(|(_, v)| v)
+                {
+                    for item in arr {
+                        push_item(item)?;
+                    }
+                } else {
+                    push_item(&val)?;
+                }
+            }
+            _ => {
+                return Err(CliError::BadKey(
+                    "invalid JSON root in --key-file".to_string(),
+                ));
+            }
+        }
+        if out.is_empty() {
+            return Err(CliError::BadKey("no keys found in --key-file".to_string()));
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if out.is_empty() {
+        return Err(CliError::BadKey("no keys found in --key-file".to_string()));
+    }
+    Ok(out)
 }
 
 /// Best-effort overwrite of a secret string before it is dropped.

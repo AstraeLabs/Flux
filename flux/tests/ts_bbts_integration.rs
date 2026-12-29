@@ -56,6 +56,7 @@ fn run_sample_aes_ts(input: PathBuf, output: PathBuf) {
         format: Some(cli::FormatArg::Progressive),
         tracks: Vec::new(),
         keys: vec![format!("{KID}:{KEY}")],
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,

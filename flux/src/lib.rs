@@ -97,8 +97,9 @@ pub use progressive::ProgressiveMux;
 #[cfg(feature = "sample-aes")]
 pub use sample_aes::{
     ExtXKey, HlsEncryptionMethod, aac_decrypt_frame, aac_encrypt_frame, ac3_decrypt_frame,
-    ac3_encrypt_frame, aes128_decrypt_segment, aes128_encrypt_segment, h264_decrypt_nal,
-    h264_encrypt_nal, iv_from_sequence_number,
+    ac3_encrypt_frame, aes128_decrypt_segment, aes128_encrypt_segment, eac3_decrypt_audio_frame,
+    eac3_encrypt_audio_frame, h264_decrypt_nal, h264_encrypt_nal, hevc_decrypt_nal,
+    hevc_encrypt_nal, hevc_nal_is_encrypted, iv_from_sequence_number,
 };
 pub use sample_entries::{
     AVCSampleEntry, HEVCSampleEntry, Mp4vSampleEntry, VisualSampleEntryFields,

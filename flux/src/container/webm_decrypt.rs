@@ -31,21 +31,67 @@ const SIGNAL_ENCRYPTED: u8 = 0x01;
 const SIGNAL_PARTITIONED: u8 = 0x02;
 
 const KEY_LEN: usize = 16;
+const MAX_PROBE_FRAMES: usize = 8;
+
+/// Decrypted sample probe collected per encrypted WebM track for wrong-key checks.
+#[cfg(feature = "cli")]
+pub(crate) struct WebmTrackProbe {
+    pub track_number: u64,
+    pub codec_id: String,
+    pub codec_private: Vec<u8>,
+    pub default_duration_ns: Option<u64>,
+    pub frames: Vec<Vec<u8>>,
+}
 
 pub fn decrypt_webm(input: &[u8], keys: &[([u8; KEY_LEN], [u8; KEY_LEN])]) -> Result<Vec<u8>> {
+    decrypt_webm_inner(input, keys, &[], None)
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn decrypt_webm_with_track_keys(
+    input: &[u8],
+    kid_keys: &[([u8; KEY_LEN], [u8; KEY_LEN])],
+    track_number_keys: &[(u64, [u8; KEY_LEN])],
+) -> Result<(Vec<u8>, Vec<WebmTrackProbe>)> {
+    let metas = harvest_webm_track_meta(input)?;
+    let mut probe_map: BTreeMap<u64, Vec<Vec<u8>>> = BTreeMap::new();
+    let out = decrypt_webm_inner(input, kid_keys, track_number_keys, Some(&mut probe_map))?;
+    let mut probes = Vec::new();
+    for m in metas {
+        if let Some(frames) = probe_map.remove(&m.track_number) {
+            probes.push(WebmTrackProbe {
+                track_number: m.track_number,
+                codec_id: m.codec_id,
+                codec_private: m.codec_private,
+                default_duration_ns: m.default_duration_ns,
+                frames,
+            });
+        }
+    }
+    Ok((out, probes))
+}
+
+fn decrypt_webm_inner(
+    input: &[u8],
+    kid_keys: &[([u8; KEY_LEN], [u8; KEY_LEN])],
+    track_number_keys: &[(u64, [u8; KEY_LEN])],
+    mut probes: Option<&mut BTreeMap<u64, Vec<Vec<u8>>>>,
+) -> Result<Vec<u8>> {
     let scanned = scan_track_kids(input)?;
 
     let mut track_keys: BTreeMap<u64, [u8; KEY_LEN]> = BTreeMap::new();
     for (track_number, kid) in scanned {
         let Some(kid) = kid else { continue };
-        if let Some((_, key)) = keys.iter().find(|(k, _)| *k == kid) {
+        if let Some((_, key)) = kid_keys.iter().find(|(k, _)| *k == kid) {
+            track_keys.insert(track_number, *key);
+        } else if let Some((_, key)) = track_number_keys.iter().find(|(t, _)| *t == track_number) {
             track_keys.insert(track_number, *key);
         }
     }
 
     if track_keys.is_empty() {
         return Err(Error::InvalidInput(
-            "webm: no track's ContentEncKeyID matches any supplied --key pair",
+            "webm: no track's ContentEncKeyID or TrackNumber matches any supplied --key pair",
         ));
     }
 
@@ -55,7 +101,11 @@ pub fn decrypt_webm(input: &[u8], keys: &[([u8; KEY_LEN], [u8; KEY_LEN])]) -> Re
         }
         let new_segment = rewrite_children(body, |id2, body2| match id2 {
             TRACKS => Ok(ElemAction::Replace(rewrite_tracks(body2, &track_keys)?)),
-            CLUSTER => Ok(ElemAction::Replace(rewrite_cluster(body2, &track_keys)?)),
+            CLUSTER => Ok(ElemAction::Replace(rewrite_cluster(
+                body2,
+                &track_keys,
+                probes.as_deref_mut(),
+            )?)),
             SEEK_HEAD | CUES => Ok(ElemAction::Drop),
             _ => Ok(ElemAction::Keep),
         })?;
@@ -126,6 +176,8 @@ fn find_content_enc_kid(encodings: &[u8]) -> Result<Option<[u8; KEY_LEN]>> {
 
 const TRACK_TYPE: u32 = 0x83;
 const CODEC_ID: u32 = 0x86;
+const CODEC_PRIVATE: u32 = 0x63A2;
+const DEFAULT_DURATION: u32 = 0x23E383;
 const LANGUAGE: u32 = 0x22B59C;
 const VIDEO: u32 = 0xE0;
 const PIXEL_WIDTH: u32 = 0xB0;
@@ -142,6 +194,8 @@ pub(crate) struct WebmTrackMeta {
     pub track_number: u64,
     pub stream_type: &'static str,
     pub codec_id: String,
+    pub codec_private: Vec<u8>,
+    pub default_duration_ns: Option<u64>,
     pub language: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -183,6 +237,8 @@ fn parse_track_entry_meta(te: &[u8]) -> Result<WebmTrackMeta> {
         track_number: 0,
         stream_type: "Unknown",
         codec_id: String::new(),
+        codec_private: Vec::new(),
+        default_duration_ns: None,
         language: None,
         width: None,
         height: None,
@@ -208,6 +264,8 @@ fn parse_track_entry_meta(te: &[u8]) -> Result<WebmTrackMeta> {
                 }
             }
             CODEC_ID => m.codec_id = String::from_utf8_lossy(e.body).into_owned(),
+            CODEC_PRIVATE => m.codec_private = e.body.to_vec(),
+            DEFAULT_DURATION => m.default_duration_ns = Some(read_uint(e.body)),
             LANGUAGE => m.language = Some(String::from_utf8_lossy(e.body).into_owned()),
             VIDEO => {
                 let mut vr = EbmlReader::new(e.body);
@@ -324,16 +382,20 @@ fn rewrite_track_entry(te: &[u8], track_keys: &BTreeMap<u64, [u8; KEY_LEN]>) -> 
     })
 }
 
-fn rewrite_cluster(cluster: &[u8], track_keys: &BTreeMap<u64, [u8; KEY_LEN]>) -> Result<Vec<u8>> {
+fn rewrite_cluster(
+    cluster: &[u8],
+    track_keys: &BTreeMap<u64, [u8; KEY_LEN]>,
+    mut probes: Option<&mut BTreeMap<u64, Vec<Vec<u8>>>>,
+) -> Result<Vec<u8>> {
     rewrite_children(cluster, |id, body| match id {
-        SIMPLE_BLOCK => match rewrite_block_bytes(body, track_keys)? {
+        SIMPLE_BLOCK => match rewrite_block_bytes(body, track_keys, probes.as_deref_mut())? {
             Some(new_body) => Ok(ElemAction::Replace(new_body)),
             None => Ok(ElemAction::Keep),
         },
         BLOCK_GROUP => {
             let new_group = rewrite_children(body, |gid, gbody| {
                 if gid == BLOCK {
-                    match rewrite_block_bytes(gbody, track_keys)? {
+                    match rewrite_block_bytes(gbody, track_keys, probes.as_deref_mut())? {
                         Some(new_block) => Ok(ElemAction::Replace(new_block)),
                         None => Ok(ElemAction::Keep),
                     }
@@ -369,6 +431,7 @@ fn lace_kind_from_flags(flags: u8) -> Result<LaceKind> {
 fn rewrite_block_bytes(
     body: &[u8],
     track_keys: &BTreeMap<u64, [u8; KEY_LEN]>,
+    mut probes: Option<&mut BTreeMap<u64, Vec<Vec<u8>>>>,
 ) -> Result<Option<Vec<u8>>> {
     let (track_number, tn_len) = read_vint_value(body).ok_or(Error::InvalidInput(
         "webm block: truncated track-number VINT",
@@ -387,13 +450,32 @@ fn rewrite_block_bytes(
     let mut header = body[..tn_len + 3].to_vec();
     let payload = &body[tn_len + 3..];
 
+    let record_probe = |probes: &mut Option<&mut BTreeMap<u64, Vec<Vec<u8>>>>,
+                        frame: &[u8],
+                        was_encrypted: bool| {
+        if was_encrypted
+            && let Some(map) = probes.as_deref_mut()
+        {
+            let entry = map.entry(track_number).or_default();
+            if entry.len() < MAX_PROBE_FRAMES {
+                entry.push(frame.to_vec());
+            }
+        }
+    };
+
     let new_payload = match lace_kind_from_flags(flags) {
-        Ok(LaceKind::None) => decrypt_block_frame(payload, key)?,
+        Ok(LaceKind::None) => {
+            let (dec, enc) = decrypt_block_frame(payload, key)?;
+            record_probe(&mut probes, &dec, enc);
+            dec
+        }
         Ok(kind) => {
             let frames = split_laced_frames(kind, payload)?;
             let mut decrypted = Vec::with_capacity(frames.len());
             for f in frames {
-                decrypted.push(decrypt_block_frame(f, key)?);
+                let (dec, enc) = decrypt_block_frame(f, key)?;
+                record_probe(&mut probes, &dec, enc);
+                decrypted.push(dec);
             }
             let relaced = build_ebml_laced_payload(&decrypted)?;
             header[tn_len + 2] = (flags & !BLOCK_FLAG_LACING_MASK) | (0b11 << 1);
@@ -539,13 +621,13 @@ fn signed_vint_width(delta: i64) -> usize {
     8
 }
 
-fn decrypt_block_frame(frame: &[u8], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
+fn decrypt_block_frame(frame: &[u8], key: &[u8; KEY_LEN]) -> Result<(Vec<u8>, bool)> {
     let signal = *frame
         .first()
         .ok_or(Error::InvalidInput("webm: empty block frame"))?;
 
     if signal & SIGNAL_ENCRYPTED == 0 {
-        return Ok(frame[1..].to_vec());
+        return Ok((frame[1..].to_vec(), false));
     }
 
     if frame.len() < 1 + WEBM_IV_SIZE {
@@ -560,7 +642,7 @@ fn decrypt_block_frame(frame: &[u8], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
     if signal & SIGNAL_PARTITIONED == 0 {
         let mut data = frame[1 + WEBM_IV_SIZE..].to_vec();
         apply_ctr(iv, key, &[], &mut data)?;
-        return Ok(data);
+        return Ok((data, true));
     }
 
     let after_iv = &frame[1 + WEBM_IV_SIZE..];
@@ -588,7 +670,7 @@ fn decrypt_block_frame(frame: &[u8], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
     let mut data = after_iv[offsets_end..].to_vec();
     let subsamples = partition_offsets_to_subsamples(&offsets, data.len())?;
     apply_ctr(iv, key, &subsamples, &mut data)?;
-    Ok(data)
+    Ok((data, true))
 }
 
 fn partition_offsets_to_subsamples(
@@ -831,7 +913,8 @@ mod tests {
     #[test]
     fn clear_frame_drops_only_signal_byte() {
         let frame = [0x00u8, 0xFC, 0x11, 0x22];
-        let out = decrypt_block_frame(&frame, &[0u8; 16]).unwrap();
+        let (out, was_enc) = decrypt_block_frame(&frame, &[0u8; 16]).unwrap();
+        assert!(!was_enc);
         assert_eq!(out, vec![0xFC, 0x11, 0x22]);
     }
 
@@ -878,7 +961,8 @@ mod tests {
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
             0xee, 0xff,
         ];
-        let out = decrypt_block_frame(frame, &key).unwrap();
+        let (out, was_enc) = decrypt_block_frame(frame, &key).unwrap();
+        assert!(was_enc);
         assert_eq!(out.len(), 211);
         assert_eq!(&out[..19], &frame[14..14 + 19]);
         assert_ne!(&out[19..], &frame[14 + 19..]);
@@ -994,7 +1078,7 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(1u64, key);
 
-        let out = rewrite_block_bytes(&body, &keys).unwrap().unwrap();
+        let out = rewrite_block_bytes(&body, &keys, None).unwrap().unwrap();
         assert_eq!(out[3], 0x06);
         let new_payload = &out[4..];
         let decrypted = split_laced_frames(LaceKind::Ebml, new_payload).unwrap();
@@ -1068,5 +1152,60 @@ mod tests {
     fn ebml_reader_still_errors_when_element_header_itself_is_truncated() {
         let mut r = EbmlReader::new(&[0x18, 0x53, 0x80]);
         assert!(r.next().is_err());
+    }
+
+    #[test]
+    fn webm_preserves_alpha_mode_and_block_additions_while_decrypting_block_group() {
+        let kid = [0x42u8; KEY_LEN];
+        let key = [0x24u8; KEY_LEN];
+        let iv = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let clear_video = b"vp9-main-plane-payload!";
+        let mut enc_video = clear_video.to_vec();
+        apply_ctr(&iv, &key, &[], &mut enc_video).unwrap();
+
+        // Alpha plane in BlockAdditional starts with 0x9D (odd byte!) to prove
+        // it is preserved verbatim rather than misread as a WebM signal byte.
+        let alpha_plane = [0x9Du8, 0x01, 0x2A, 0x40, 0x00, 0x30, 0x00, 0xDE, 0xAD];
+
+        // TrackEntry with Video { AlphaMode = 1 } + ContentEncodings
+        let alpha_mode = elem(&[0x53, 0xC0], &[0x01]);
+        let video = elem(&[0xE0], &alpha_mode);
+        let track_number = elem(&[0xD7], &[0x01]);
+        let key_id = elem(&[0x47, 0xE2], &kid);
+        let content_encryption = elem(&[0x50, 0x35], &key_id);
+        let content_encoding = elem(&[0x62, 0x40], &content_encryption);
+        let content_encodings = elem(&[0x6D, 0x80], &content_encoding);
+
+        let mut te_body = track_number;
+        te_body.extend_from_slice(&video);
+        te_body.extend_from_slice(&content_encodings);
+        let tracks = elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &te_body));
+
+        // BlockGroup { Block (encrypted), BlockAdditions { BlockMore { BlockAddID=1, BlockAdditional } } }
+        let mut block_body = vec![0x81, 0x00, 0x00, 0x00]; // track 1, ts=0, flags=0
+        block_body.push(SIGNAL_ENCRYPTED);
+        block_body.extend_from_slice(&iv);
+        block_body.extend_from_slice(&enc_video);
+        let block = elem(&[0xA1], &block_body);
+
+        let mut block_more_body = elem(&[0xEE], &[0x01]);
+        block_more_body.extend_from_slice(&elem(&[0xA5], &alpha_plane));
+        let block_additions = elem(&[0x75, 0xA1], &elem(&[0xA6], &block_more_body));
+
+        let mut bg_body = block;
+        bg_body.extend_from_slice(&block_additions);
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &elem(&[0xA0], &bg_body));
+
+        let mut seg_body = tracks;
+        seg_body.extend_from_slice(&cluster);
+        let webm = elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+
+        let out = decrypt_webm(&webm, &[(kid, key)]).unwrap();
+        // Main video payload is decrypted.
+        assert!(out.windows(clear_video.len()).any(|w| w == clear_video));
+        // AlphaMode=1 (53 C0 81 01) survives inside Video.
+        assert!(out.windows(4).any(|w| w == [0x53, 0xC0, 0x81, 0x01]));
+        // BlockAdditional alpha plane survives byte-for-byte untouched.
+        assert!(out.windows(alpha_plane.len()).any(|w| w == alpha_plane));
     }
 }

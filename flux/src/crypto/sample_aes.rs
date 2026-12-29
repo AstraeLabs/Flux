@@ -22,6 +22,10 @@ pub const H264_MIN_ENCRYPTED_NAL_LEN: usize = 48;
 pub const H264_CLEAR_PREFIX_LEN: usize = 32;
 pub const H264_SKIP_LEN: usize = 144;
 
+pub const HEVC_MIN_ENCRYPTED_NAL_LEN: usize = 48;
+pub const HEVC_CLEAR_PREFIX_LEN: usize = 32;
+pub const HEVC_SKIP_LEN: usize = 144;
+
 pub const AUDIO_CLEAR_LEADER_LEN: usize = 16;
 pub const ADTS_HEADER_LEN_NO_CRC: usize = 7;
 pub const ADTS_HEADER_LEN_WITH_CRC: usize = 9;
@@ -191,6 +195,51 @@ pub fn h264_decrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -
     h264_decrypt_nal_with_removed(key, iv, nal).0
 }
 
+/// True when an HEVC Annex-B NAL unit is eligible for HLS SAMPLE-AES 1-in-10 encryption:
+/// VCL slice NAL unit (`nal_unit_type` in `0..=31`) with length > 48 bytes.
+pub fn hevc_nal_is_encrypted(nal: &[u8]) -> bool {
+    if nal.len() <= HEVC_MIN_ENCRYPTED_NAL_LEN || nal.len() < 2 {
+        return false;
+    }
+    let nal_type = (nal[0] >> 1) & 0x3F;
+    nal_type <= 31
+}
+
+/// Encrypt an already-escaped HEVC Annex-B NAL unit per HLS SAMPLE-AES:
+/// 32-byte clear prefix, 1-in-10 chained AES-128-CBC (trailing `<= 16` bytes left clear),
+/// followed by one layer of `00 00 03` start-code emulation prevention.
+pub fn hevc_encrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -> Vec<u8> {
+    if !hevc_nal_is_encrypted(nal) {
+        return nal.to_vec();
+    }
+    let mut raw = nal.to_vec();
+    h264_transform_pattern(key, iv, &mut raw, true);
+    h264_escape(&raw)
+}
+
+/// Decrypt an HLS SAMPLE-AES HEVC Annex-B NAL unit, returning both the decrypted
+/// NAL bytes and the sorted byte offsets within `nal` of every removed
+/// SAMPLE-AES emulation-prevention (`0x03`) byte.
+pub(crate) fn hevc_decrypt_nal_with_removed(
+    key: &[u8; KEY_LEN],
+    iv: &[u8; BLOCK_LEN],
+    nal: &[u8],
+) -> (Vec<u8>, Vec<usize>) {
+    if !hevc_nal_is_encrypted(nal) {
+        return (nal.to_vec(), Vec::new());
+    }
+    let (mut raw, removed) = h264_unescape_with_removed(nal);
+    if !hevc_nal_is_encrypted(&raw) {
+        return (nal.to_vec(), Vec::new());
+    }
+    h264_transform_pattern(key, iv, &mut raw, false);
+    (raw, removed)
+}
+
+pub fn hevc_decrypt_nal(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], nal: &[u8]) -> Vec<u8> {
+    hevc_decrypt_nal_with_removed(key, iv, nal).0
+}
+
 fn audio_transform(
     key: &[u8; KEY_LEN],
     iv: &[u8; BLOCK_LEN],
@@ -258,6 +307,66 @@ pub fn ac3_decrypt_frame(key: &[u8; KEY_LEN], iv: &[u8; BLOCK_LEN], frame: &[u8]
     let mut out = frame.to_vec();
     audio_transform(key, iv, &mut out, AUDIO_CLEAR_LEADER_LEN, false);
     out
+}
+
+fn eac3_transform_audio_frame(
+    key: &[u8; KEY_LEN],
+    iv: &[u8; BLOCK_LEN],
+    syncframes: &[&[u8]],
+    encrypt: bool,
+) -> Vec<u8> {
+    let total: usize = syncframes.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    if encrypt {
+        let mut enc = Aes128CbcEnc::new(key.into(), iv.into());
+        for sf in syncframes {
+            let start = out.len();
+            out.extend_from_slice(sf);
+            if sf.len() > AUDIO_CLEAR_LEADER_LEN {
+                let body = &mut out[start + AUDIO_CLEAR_LEADER_LEN..];
+                let whole = (body.len() / BLOCK_LEN) * BLOCK_LEN;
+                for chunk in body[..whole].chunks_exact_mut(BLOCK_LEN) {
+                    enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                }
+            }
+        }
+    } else {
+        let mut dec = Aes128CbcDec::new(key.into(), iv.into());
+        for sf in syncframes {
+            let start = out.len();
+            out.extend_from_slice(sf);
+            if sf.len() > AUDIO_CLEAR_LEADER_LEN {
+                let body = &mut out[start + AUDIO_CLEAR_LEADER_LEN..];
+                let whole = (body.len() / BLOCK_LEN) * BLOCK_LEN;
+                for chunk in body[..whole].chunks_exact_mut(BLOCK_LEN) {
+                    dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encrypt one Enhanced AC-3 audio frame (one independent syncframe plus any
+/// associated dependent syncframes) per Apple HLS SAMPLE-AES: each syncframe
+/// leaves its first 16 bytes and any `<16`-byte trailer clear, while CBC
+/// chains across syncframes within the same audio frame.
+pub fn eac3_encrypt_audio_frame(
+    key: &[u8; KEY_LEN],
+    iv: &[u8; BLOCK_LEN],
+    syncframes: &[&[u8]],
+) -> Vec<u8> {
+    eac3_transform_audio_frame(key, iv, syncframes, true)
+}
+
+/// Decrypt one Enhanced AC-3 audio frame (one independent syncframe plus any
+/// associated dependent syncframes) per Apple HLS SAMPLE-AES.
+pub fn eac3_decrypt_audio_frame(
+    key: &[u8; KEY_LEN],
+    iv: &[u8; BLOCK_LEN],
+    syncframes: &[&[u8]],
+) -> Vec<u8> {
+    eac3_transform_audio_frame(key, iv, syncframes, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

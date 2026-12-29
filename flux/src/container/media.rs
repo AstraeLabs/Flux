@@ -258,6 +258,11 @@ pub(crate) fn track_spec_from_trak(trak: &TrackBox) -> Result<TrackSpec> {
 
     let config = codec_config_from_entry(entry)?;
     let mut spec = TrackSpec::new(track_id, timescale, config);
+    for extra_entry in stsd.entries.iter().skip(1) {
+        if let Ok(extra_cfg) = codec_config_from_entry(extra_entry) {
+            spec.extra_configs.push(extra_cfg);
+        }
+    }
     spec.edit_list = trak.edts.as_ref().and_then(|e| e.elst.clone());
     Ok(spec)
 }
@@ -273,7 +278,7 @@ pub(crate) fn skipped_track(err: Error) -> SkippedTrack {
     }
 }
 
-fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
+pub(crate) fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
     match entry {
         SampleEntryVariant::Avc1(avc) => {
             let (width, height) = if avc.visual.width != 0 && avc.visual.height != 0 {
@@ -327,6 +332,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 config: vvc.config.clone(),
                 width,
                 height,
+                codec_fourcc: vvc.codec_type,
                 extra_boxes: vvc
                     .extra_boxes
                     .iter()
@@ -346,6 +352,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 config: av1.config.clone(),
                 width,
                 height,
+                codec_fourcc: av1.codec_type,
                 extra_boxes: av1
                     .extra_boxes
                     .iter()
@@ -378,6 +385,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
         }
         SampleEntryVariant::Mp4a(mp4a) => {
             let esds = esds_from_config_boxes(&mp4a.config_boxes)?;
+            let extra_boxes = collect_audio_extra_boxes(&mp4a.config_boxes, &[b"esds"]);
             let oti = esds
                 .es_descriptor
                 .decoder_config
@@ -390,6 +398,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                     channel_count: mp4a.channelcount,
                     sample_rate: mp4a.samplerate >> 16,
                     sample_size: mp4a.samplesize,
+                    extra_boxes,
                 })
             } else {
                 Ok(CodecConfig::Aac {
@@ -397,6 +406,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                     channel_count: mp4a.channelcount,
                     sample_rate: mp4a.samplerate >> 16,
                     sample_size: mp4a.samplesize,
+                    extra_boxes,
                 })
             }
         }
@@ -407,6 +417,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: ac3.channelcount,
                 sample_rate: ac3.samplerate >> 16,
                 sample_size: ac3.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&ac3.config_boxes, &[b"dac3"]),
             })
         }
         SampleEntryVariant::Ec3(ec3) => {
@@ -416,6 +427,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: ec3.channelcount,
                 sample_rate: ec3.samplerate >> 16,
                 sample_size: ec3.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&ec3.config_boxes, &[b"dec3"]),
             })
         }
         SampleEntryVariant::Opus(opus) => {
@@ -425,6 +437,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: opus.channelcount,
                 sample_rate: opus.samplerate >> 16,
                 sample_size: opus.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&opus.config_boxes, &[b"dOps"]),
             })
         }
         SampleEntryVariant::Flac(flac) => {
@@ -434,6 +447,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: flac.channelcount,
                 sample_rate: flac.samplerate >> 16,
                 sample_size: flac.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&flac.config_boxes, &[b"dfLa"]),
             })
         }
         SampleEntryVariant::Alac(alac) => {
@@ -449,10 +463,11 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count,
                 sample_rate,
                 sample_size,
+                extra_boxes: collect_audio_extra_boxes(&alac.config_boxes, &[b"alac"]),
             })
         }
         SampleEntryVariant::Apac(apac) => Ok(CodecConfig::Apac {
-            config_boxes: apac.config_boxes.clone(),
+            config_boxes: collect_audio_extra_boxes(&apac.config_boxes, &[]),
             channel_count: apac.channelcount,
             sample_rate: apac.samplerate >> 16,
             sample_size: apac.samplesize,
@@ -467,6 +482,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: mlpa.channelcount,
                 sample_rate: mlpa.samplerate >> 16,
                 sample_size: mlpa.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&mlpa.config_boxes, &[b"dmlp"]),
             })
         }
         SampleEntryVariant::Dts(dts) => {
@@ -479,6 +495,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: dts.channelcount,
                 sample_rate: dts.samplerate >> 16,
                 sample_size: dts.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&dts.config_boxes, &[b"ddts", b"udts"]),
             })
         }
         SampleEntryVariant::Mha(mha) => {
@@ -496,6 +513,7 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: mha.channelcount,
                 sample_rate: mha.samplerate >> 16,
                 sample_size: mha.samplesize,
+                extra_boxes: collect_audio_extra_boxes(&mha.config_boxes, &[&MHAC_FOURCC]),
             })
         }
         SampleEntryVariant::Ac4(ac4) => {
@@ -508,6 +526,10 @@ fn codec_config_from_entry(entry: &SampleEntryVariant) -> Result<CodecConfig> {
                 channel_count: ac4.channelcount,
                 sample_rate: ac4.samplerate >> 16,
                 sample_size: ac4.samplesize,
+                extra_boxes: collect_audio_extra_boxes(
+                    &ac4.config_boxes,
+                    &[&crate::ac4::DAC4_FOURCC],
+                ),
             })
         }
         SampleEntryVariant::Stpp(_) => Ok(CodecConfig::Subtitle {
@@ -547,6 +569,21 @@ pub(crate) fn refine_legacy_config(config: &mut CodecConfig, samples: &[Sample])
 
 fn esds_from_config_boxes(boxes: &[OpaqueBox]) -> Result<EsdsBox> {
     EsdsBox::parse_body(config_box_body(boxes, b"esds")?)
+}
+
+pub(crate) fn collect_audio_extra_boxes(
+    boxes: &[OpaqueBox],
+    skip_fourccs: &[&[u8; 4]],
+) -> Vec<OpaqueBox> {
+    boxes
+        .iter()
+        .filter(|b| {
+            &b.box_type != b"sinf"
+                && &b.box_type != b"4snf"
+                && !skip_fourccs.contains(&&b.box_type)
+        })
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn config_box_body<'b>(boxes: &'b [OpaqueBox], fourcc: &[u8; 4]) -> Result<&'b [u8]> {

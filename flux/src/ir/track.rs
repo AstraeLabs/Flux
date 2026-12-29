@@ -10,6 +10,8 @@ pub struct TrackSpec {
     pub track_id: u32,
     pub timescale: u32,
     pub config: CodecConfig,
+    /// Additional `stsd` sample-description entries (indices 2..=N) for multi-`stsd` tracks.
+    pub extra_configs: Vec<CodecConfig>,
     pub edit_list: Option<crate::timing::EditListBox>,
 }
 
@@ -19,6 +21,7 @@ impl TrackSpec {
             track_id,
             timescale,
             config,
+            extra_configs: Vec::new(),
             edit_list: None,
         }
     }

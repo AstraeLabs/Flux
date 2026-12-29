@@ -35,6 +35,7 @@ fn args() -> Args {
         format: None,
         tracks: Vec::new(),
         keys: Vec::new(),
+        key_file: None,
         fragments_info: None,
         ffmpeg_path: None,
         key_sanity_check: false,
